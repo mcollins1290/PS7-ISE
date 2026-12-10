@@ -16,6 +16,7 @@ public partial class MainWindow : Window
     private const string FileFilter = "PowerShell scripts (*.ps1;*.psm1;*.psd1)|*.ps1;*.psm1;*.psd1|All files (*.*)|*.*";
     private const double DefaultFontSize = 14;
 
+    private readonly bool _settingsExisted = File.Exists(Settings.FilePath);
     private readonly Settings _settings = Settings.Load();
     private readonly OutputConsole _console;
     private readonly ConcurrentQueue<Action> _uiQueue = new();
@@ -64,9 +65,24 @@ public partial class MainWindow : Window
         AutoUpdateMenuItem.IsChecked = _settings.CheckForUpdatesOnStartup;
         UpdateTitle();
 
+        // v1.0.0 didn't record its version, so existing settings without one mean an upgrade from 1.0.0.
+        bool justUpdated = _settings.LastRunVersion == null
+            ? _settingsExisted
+            : Version.TryParse(_settings.LastRunVersion, out var lastRun) && lastRun < AppInfo.Version;
+        if (_settings.LastRunVersion != AppInfo.Version.ToString())
+        {
+            _settings.LastRunVersion = AppInfo.Version.ToString();
+            _settings.Save();
+        }
+
         Loaded += (_, _) =>
         {
             StartSession();
+            if (justUpdated)
+            {
+                _console.Append($"{AppInfo.Name} was updated to {AppInfo.VersionText}.", true, OutputConsole.InfoBrush);
+                _ = ShowUpdatedNoticeAsync();
+            }
             if (_settings.CheckForUpdatesOnStartup)
                 _ = CheckForUpdatesAsync(interactive: false);
         };
@@ -148,6 +164,13 @@ public partial class MainWindow : Window
     }
 
     private bool _skipSaveCheck;
+
+    private async Task ShowUpdatedNoticeAsync()
+    {
+        // Wait until PowerShell has started, so the startup status text doesn't overwrite it.
+        for (int i = 0; i < 100 && _session is not { IsReady: true }; i++) await Task.Delay(100);
+        StatusText.Text = $"Updated to {AppInfo.VersionText}";
+    }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
 
