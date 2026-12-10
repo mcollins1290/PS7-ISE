@@ -12,6 +12,7 @@ public partial class App : Application
             MessageBox.Show(ex.Exception.Message, "PowerShell 7 ISE", MessageBoxButton.OK, MessageBoxImage.Error);
             ex.Handled = true;
         };
+        Theme.Apply(Settings.Load().Theme);
         new MainWindow(e.Args).Show();
     }
 }

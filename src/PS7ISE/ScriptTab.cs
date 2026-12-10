@@ -48,9 +48,7 @@ public sealed class ScriptTab
         Editor.Options.HighlightCurrentLine = true;
         Editor.Options.EnableHyperlinks = false;
         Editor.Options.EnableEmailHyperlinks = false;
-        Editor.TextArea.TextView.CurrentLineBackground = new SolidColorBrush(Color.FromRgb(0xF3, 0xF6, 0xFB));
-        Editor.TextArea.TextView.CurrentLineBorder = new Pen(new SolidColorBrush(Color.FromRgb(0xE3, 0xE8, 0xF0)), 1);
-        Editor.LineNumbersForeground = new SolidColorBrush(Color.FromRgb(0x2B, 0x91, 0xAF));
+        ApplyTheme();
         Search = SearchPanel.Install(Editor);
         Editor.TextChanged += (_, _) => { if (!IsDirty) { IsDirty = true; UpdateHeader(); } };
 
@@ -79,6 +77,23 @@ public sealed class ScriptTab
 
         TabItem = new TabItem { Header = header, Content = Editor, Tag = this };
         UpdateHeader();
+    }
+
+    public void ApplyTheme()
+    {
+        Editor.Background = Theme.EditorBackground;
+        Editor.Foreground = Theme.EditorForeground;
+        Editor.LineNumbersForeground = Theme.LineNumbers;
+        Editor.TextArea.Caret.CaretBrush = Theme.EditorForeground;
+        Editor.TextArea.SelectionBrush = Theme.Selection;
+        Editor.TextArea.SelectionForeground = null;
+        Editor.TextArea.SelectionBorder = null;
+        Editor.TextArea.TextView.CurrentLineBackground = Theme.CurrentLineBackground;
+        Editor.TextArea.TextView.CurrentLineBorder = new Pen(Theme.CurrentLineBorder, 1);
+        // Re-read the (possibly re-coloured) syntax definition.
+        var def = Editor.SyntaxHighlighting;
+        Editor.SyntaxHighlighting = null;
+        Editor.SyntaxHighlighting = def;
     }
 
     public void Load(string path)

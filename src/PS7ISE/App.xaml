@@ -1,5 +1,6 @@
 <Application x:Class="PS7ISE.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Colours are set at startup by Theme.Apply (Theme.cs). -->
     <Application.Resources />
 </Application>

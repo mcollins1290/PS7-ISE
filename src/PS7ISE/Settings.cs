@@ -14,6 +14,8 @@ public sealed class Settings
     public double? Top { get; set; }
     public bool Maximized { get; set; }
     public bool CheckForUpdatesOnStartup { get; set; } = true;
+    [System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter))]
+    public AppTheme Theme { get; set; } = AppTheme.Light;
     /// <summary>The version that last ran, used to show "Updated to vX" once after an update.</summary>
     public string? LastRunVersion { get; set; }
     /// <summary>Optional full path to a specific pwsh.exe. Leave empty to use the newest installed version.</summary>

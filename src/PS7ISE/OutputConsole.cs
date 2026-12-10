@@ -35,8 +35,6 @@ public sealed class OutputConsole
 
     public TextEditor Editor { get; }
 
-    public static readonly Brush Background = Freeze(Color.FromRgb(0x01, 0x24, 0x56));
-    public static readonly Brush Foreground = Freeze(Color.FromRgb(0xEE, 0xED, 0xF0));
     public static readonly Brush ErrorBrush = Freeze(Color.FromRgb(0xFF, 0x6B, 0x6B));
     public static readonly Brush WarningBrush = Freeze(Color.FromRgb(0xFF, 0xC1, 0x4D));
     public static readonly Brush VerboseBrush = Freeze(Color.FromRgb(0x61, 0xD6, 0xD6));
@@ -69,13 +67,18 @@ public sealed class OutputConsole
         editor.IsReadOnly = true;
         editor.ShowLineNumbers = false;
         editor.WordWrap = true;
-        editor.Background = Background;
-        editor.Foreground = Foreground;
-        editor.TextArea.Caret.CaretBrush = Foreground;
-        editor.TextArea.SelectionBrush = Freeze(Color.FromArgb(0x90, 0x3A, 0x6E, 0xA5));
         editor.TextArea.SelectionForeground = null;
         editor.TextArea.SelectionBorder = null;
         editor.TextArea.TextView.LineTransformers.Add(new Colorizer(this));
+        ApplyTheme();
+    }
+
+    public void ApplyTheme()
+    {
+        Editor.Background = Theme.ConsoleBackground;
+        Editor.Foreground = Theme.ConsoleForeground;
+        Editor.TextArea.Caret.CaretBrush = Theme.ConsoleForeground;
+        Editor.TextArea.SelectionBrush = Theme.ConsoleSelection;
     }
 
     public static Brush? BrushFor(OutputKind kind, string? hostColor) => kind switch

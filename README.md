@@ -26,6 +26,7 @@ The app checks for new versions at startup (you can turn this off under **Help**
 - **Stop** (Ctrl+Break) stops the running script; **Restart PowerShell** starts a fresh session
 - Copy and paste in the editor, console and command box (right-click menus too); **Clear Console** with Ctrl+L or `cls`
 - Zoom with Ctrl+mouse wheel or Ctrl +/-
+- Light and dark themes, or follow the Windows setting (**View → Theme**)
 - Optional "Edit with PowerShell 7 ISE" item in the right-click menu for `.ps1` files
 - Reopens the files you had open last time
 

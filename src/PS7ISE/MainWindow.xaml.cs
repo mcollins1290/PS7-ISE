@@ -63,6 +63,9 @@ public partial class MainWindow : Window
         if (Tabs.Items.Count == 0) NewTab();
 
         AutoUpdateMenuItem.IsChecked = _settings.CheckForUpdatesOnStartup;
+        UpdateThemeMenu();
+        Theme.Changed += OnThemeChanged;
+        Closed += (_, _) => Theme.Changed -= OnThemeChanged;
         UpdateTitle();
 
         // v1.0.0 didn't record its version, so existing settings without one mean an upgrade from 1.0.0.
@@ -710,6 +713,31 @@ public partial class MainWindow : Window
             tab.Editor.ScrollToLine(line);
             FocusEditor();
         }
+    }
+
+    private void Theme_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: string tag } && Enum.TryParse<AppTheme>(tag, out var theme))
+        {
+            _settings.Theme = theme;
+            _settings.Save();
+            Theme.Apply(theme);
+        }
+        UpdateThemeMenu();
+    }
+
+    private void OnThemeChanged()
+    {
+        foreach (var t in AllTabs) t.ApplyTheme();
+        _console.ApplyTheme();
+        UpdateThemeMenu();
+    }
+
+    private void UpdateThemeMenu()
+    {
+        ThemeLightItem.IsChecked = Theme.Selected == AppTheme.Light;
+        ThemeDarkItem.IsChecked = Theme.Selected == AppTheme.Dark;
+        ThemeSystemItem.IsChecked = Theme.Selected == AppTheme.System;
     }
 
     private void ZoomIn_Click(object sender, RoutedEventArgs e) => SetFontSize(_fontSize + 1);
