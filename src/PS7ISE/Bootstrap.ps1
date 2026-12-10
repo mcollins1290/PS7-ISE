@@ -1,9 +1,9 @@
 # PS7ISE host bootstrap.
 # Runs inside pwsh.exe and talks to the ISE window over a private named pipe (in) and stdout (out).
 #
-# pwsh's own stdin is an empty, closed pipe. Programs started by a script inherit it, so a
-# program that asks a question (ssh/pscp host-key or password prompts, "set /p", etc.) reads
-# end-of-input straight away and fails with a message, instead of hanging forever.
+# pwsh's console is a pseudo console owned by the window, and it is also pwsh's stdin. Programs
+# a script starts use it too, so their questions (ssh/pscp host keys, passwords, "set /p")
+# appear in the window and the answers typed there reach them.
 #
 # Window -> pwsh (named pipe $env:PS7ISE_PIPE, one message per line):
 #   R <width> <base64 code>   run code in the global scope

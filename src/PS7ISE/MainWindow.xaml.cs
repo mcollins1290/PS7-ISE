@@ -236,7 +236,16 @@ public partial class MainWindow : Window
                 s.Output += (kind, text, newline, color) => _uiQueue.Enqueue(() =>
                 {
                     _lastOutput = DateTime.UtcNow;
+                    if (_consoleLineOpen) { _console.EnsureNewLine(); _consoleLineOpen = false; }
                     _console.Append(text, newline, OutputConsole.BrushFor(kind, color));
+                });
+                // Questions that programs write straight to the console (often without a line end).
+                s.ConsoleText += text => _uiQueue.Enqueue(() =>
+                {
+                    _lastOutput = DateTime.UtcNow;
+                    _console.Append(text, false, null);
+                    _consoleLineOpen = !text.EndsWith('\n');
+                    UpdateState();
                 });
                 s.ClearRequested += () => _uiQueue.Enqueue(_console.Clear);
                 s.InputRequested += (prompt, mask) => _uiQueue.Enqueue(() => AnswerReadHost(prompt, mask));
@@ -303,8 +312,12 @@ public partial class MainWindow : Window
         if (s == null) return;
         VersionText.Text = s.Version != null ? $"PowerShell {s.Version}" : "";
         VersionText.ToolTip = s.PwshPath;
-        PromptText.Text = $"PS {s.Location}>";
-        if (!s.IsBusy) _runStart = null;
+        bool answering = s is { IsBusy: true, IsReady: true };
+        PromptText.Text = answering ? "Answer>" : $"PS {s.Location}>";
+        CommandBox.ToolTip = answering
+            ? "A script is running. Type an answer for a program that is waiting and press Enter (Ctrl+D sends end of input)"
+            : "Type a command and press Enter to run it (Shift+Enter for a new line, Up/Down for history)";
+        if (!s.IsBusy) { _runStart = null; _consoleLineOpen = false; }
         StatusText.Text = !s.IsReady ? "Starting PowerShell..." : s.IsBusy ? RunningText() : "Ready";
     }
 
@@ -312,6 +325,7 @@ public partial class MainWindow : Window
 
     private const int QuietHintSeconds = 20;
     private DateTime? _runStart;
+    private bool _consoleLineOpen; // a program wrote a question to the console and is probably waiting
     private DateTime _lastOutput;
     private bool _quietHintShown;
 
@@ -321,7 +335,8 @@ public partial class MainWindow : Window
         var elapsed = DateTime.UtcNow - start;
         var quiet = (int)(DateTime.UtcNow - _lastOutput).TotalSeconds;
         var text = $"Running {(int)elapsed.TotalMinutes}:{elapsed.Seconds:00}  (Ctrl+Break to stop)";
-        if (quiet >= QuietHintSeconds) text += $"  -  no output for {quiet}s";
+        if (_consoleLineOpen && quiet >= 1) text += "  -  waiting for an answer? Type it in the box below and press Enter";
+        else if (quiet >= QuietHintSeconds) text += $"  -  no output for {quiet}s";
         return text;
     }
 
@@ -330,13 +345,14 @@ public partial class MainWindow : Window
     {
         if (_session is not { IsBusy: true, IsReady: true } || _runStart == null) return;
         StatusText.Text = RunningText();
-        if (!_quietHintShown && (DateTime.UtcNow - _lastOutput).TotalSeconds >= QuietHintSeconds)
+        if (!_quietHintShown && !_consoleLineOpen && (DateTime.UtcNow - _lastOutput).TotalSeconds >= QuietHintSeconds)
         {
             _quietHintShown = true;
             Drain();
             _console.EnsureNewLine();
             _console.Append($"(Still running, no output for {QuietHintSeconds} seconds. That's normal for slow commands. " +
-                            "If you expected it to finish, it may be waiting for something; press Stop (Ctrl+Break) to cancel it.)",
+                            "If a program is waiting for an answer, type it in the box below and press Enter; " +
+                            "press Stop (Ctrl+Break) to cancel the script.)",
                 true, OutputConsole.InfoBrush);
             OutputEditor.ScrollToEnd();
         }
@@ -628,6 +644,26 @@ public partial class MainWindow : Window
 
     private void CommandBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        // While a script runs, the box sends answers to whatever program is waiting for input.
+        if (_session is { IsBusy: true, IsReady: true } s)
+        {
+            if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                e.Handled = true;
+                s.SendConsoleInput(CommandBox.Text.Replace("\r\n", "\r").Replace('\n', '\r') + "\r");
+                CommandBox.Clear();
+                _consoleLineOpen = false;
+                _lastOutput = DateTime.UtcNow;
+                return;
+            }
+            if (e.Key == Key.D && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                s.SendConsoleInput("\u001A\r"); // Ctrl+Z, Enter: end of input for console programs
+                return;
+            }
+        }
+
         if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
         {
             e.Handled = true;

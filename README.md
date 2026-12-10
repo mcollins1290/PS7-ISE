@@ -29,6 +29,8 @@ The app checks for new versions at startup (you can turn this off under **Help**
 - A command box under the console for one-off commands (Up/Down for history, Shift+Enter for a new line)
 - Variables and functions stay in the session between runs, like the ISE
 - `Read-Host` and `Get-Credential` prompt you in a dialog
+- Programs that ask questions while a script runs (for example `pscp`/`ssh` host keys and passwords, "Continue? (y/n)") can be answered: the box under the console becomes **Answer>**, so type the answer and press Enter. Ctrl+D sends "end of input".
+- The status bar shows how long a script has been running, and the console notes when there has been no output for 20 seconds
 - **Stop** (Ctrl+Break) stops the running script; **Restart PowerShell** starts a fresh session
 - Copy and paste in the editor, console and command box (right-click menus too); **Clear Console** with Ctrl+L or `cls`
 - Zoom with Ctrl+mouse wheel or Ctrl +/-
@@ -56,8 +58,8 @@ Your all-hosts profile (`Documents\PowerShell\profile.ps1`) is loaded. Console-o
 
 - No debugger (breakpoints/stepping) and no IntelliSense.
 - Progress bars (`Write-Progress`) are not shown.
-- Programs that need an interactive console window (e.g. `ssh`/`pscp` host-key or password prompts, or full-screen tools) can't be answered in the console pane. They get an empty input, so they stop with an error instead of hanging. Answer the prompt once in Windows Terminal (for example to cache a host key), or use options like `pscp -batch` and key-based login.
-- While a script runs, the status bar shows how long it has been running, and the console notes when there has been no output for 20 seconds.
+- Full-screen console programs (editors, `top`-style tools) don't display properly in the console pane. Run those in Windows Terminal.
+- A question that a program prints to its normal output without ending the line (such as `set /p`) only appears once you answer it. Questions written to the console directly, like those from PuTTY tools and `ssh`, appear straight away.
 - Confirmation prompts such as `-Confirm` fail rather than asking. Use `-Confirm:$false` or `-Force`.
 
 ## Settings

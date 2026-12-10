@@ -12,15 +12,17 @@ public enum OutputKind { Output, Error, Warning, Verbose, Debug, Host, Echo, Inf
 /// <summary>
 /// Runs a long-lived pwsh.exe process and talks to it using the protocol defined in
 /// Bootstrap.ps1: messages go in over a private named pipe and results come back on stdout.
-/// pwsh's stdin is closed straight away, so programs a script starts can't block waiting
-/// for input that can never arrive. Events are raised on background threads.
+/// pwsh's console is a pseudo console owned by this app, so questions that programs write
+/// straight to the console (ssh/pscp host keys, passwords, "Press any key") show up through
+/// <see cref="ConsoleText"/> and can be answered with <see cref="SendConsoleInput"/>.
+/// Events are raised on background threads.
 /// </summary>
 public sealed class PowerShellSession : IDisposable
 {
     private const char Marker = '\u001F';
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
-    private Process? _process;
+    private PseudoConsoleProcess? _process;
     private NamedPipeServerStream? _pipe;
     private StreamWriter? _pipeWriter;
     private Task? _pipeConnected;
@@ -37,6 +39,8 @@ public sealed class PowerShellSession : IDisposable
     /// <summary>kind, text, newline, Write-Host colour name (or null)</summary>
     public event Action<OutputKind, string, bool, string?>? Output;
     public event Action? ClearRequested;
+    /// <summary>Text written straight to the console (already converted to plain text; may end mid-line).</summary>
+    public event Action<string>? ConsoleText;
     /// <summary>prompt, mask input</summary>
     public event Action<string, bool>? InputRequested;
     public event Action? StateChanged;
@@ -51,26 +55,14 @@ public sealed class PowerShellSession : IDisposable
             bootstrap = r.ReadToEnd();
         string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(bootstrap));
 
-        var psi = new ProcessStartInfo(PwshPath, $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Utf8NoBom,
-            StandardErrorEncoding = Utf8NoBom,
-            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        };
-
         // Private pipe for window -> pwsh messages. CurrentUserOnly limits it to this Windows user.
         var pipeName = $"PS7ISE-{Environment.ProcessId}-{Guid.NewGuid():N}";
         var pipe = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        psi.Environment["PS7ISE_PIPE"] = pipeName;
+        var env = new Dictionary<string, string> { ["PS7ISE_PIPE"] = pipeName };
 
         int gen;
-        Process p;
+        PseudoConsoleProcess p;
         lock (_sync)
         {
             gen = ++_generation;
@@ -79,18 +71,29 @@ public sealed class PowerShellSession : IDisposable
             _pipe = pipe;
             _pipeWriter = null; // created once pwsh has connected (see Send)
             _pipeConnected = pipe.WaitForConnectionAsync();
-            p = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            p.Exited += (_, _) => OnExited(gen);
-            p.Start();
-            // Leave pwsh (and every program it starts) with an empty input: anything that
-            // tries to ask a question gets "end of input" at once instead of waiting forever.
-            p.StandardInput.Close();
+            try
+            {
+                p = PseudoConsoleProcess.Start(PwshPath, $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}",
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), env,
+                    ConsoleColumns, ConsoleRows, Utf8NoBom);
+            }
+            catch
+            {
+                pipe.Dispose();
+                _pipe = null;
+                _pipeConnected = null;
+                IsBusy = false;
+                throw;
+            }
             _process = p;
         }
+        p.Process.EnableRaisingEvents = true;
+        p.Process.Exited += (_, _) => OnExited(gen); // also fires at once if it has already exited
         StateChanged?.Invoke();
 
         new Thread(() => ReadStdout(p, gen)) { IsBackground = true, Name = "pwsh-stdout" }.Start();
         new Thread(() => ReadStderr(p, gen)) { IsBackground = true, Name = "pwsh-stderr" }.Start();
+        new Thread(() => ReadConsole(p, gen)) { IsBackground = true, Name = "pwsh-console" }.Start();
     }
 
     public bool Run(string code, int width)
@@ -103,6 +106,22 @@ public sealed class PowerShellSession : IDisposable
         }
         StateChanged?.Invoke();
         return true;
+    }
+
+    /// <summary>Types text into the console, for a program that is waiting for an answer ("\r" is Enter).</summary>
+    public void SendConsoleInput(string text)
+    {
+        PseudoConsoleProcess? p;
+        lock (_sync) p = _process;
+        if (p == null) return;
+        try
+        {
+            var bytes = Utf8NoBom.GetBytes(text);
+            p.ConsoleInput.Write(bytes, 0, bytes.Length);
+            p.ConsoleInput.Flush();
+        }
+        catch (IOException) { }
+        catch (InvalidOperationException) { }
     }
 
     public void SendInput(string? text)
@@ -155,7 +174,28 @@ public sealed class PowerShellSession : IDisposable
         catch (AggregateException) { }
     }
 
-    private void ReadStdout(Process p, int gen)
+    // Programs that format to the console width see this many columns.
+    private const short ConsoleColumns = 160;
+    private const short ConsoleRows = 50;
+
+    private void ReadConsole(PseudoConsoleProcess p, int gen)
+    {
+        var filter = new ConsoleTextFilter();
+        var buffer = new byte[4096];
+        try
+        {
+            int n;
+            while ((n = p.ConsoleOutput.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (gen != _generation) return;
+                var text = filter.Feed(buffer, n);
+                if (text.Length > 0) ConsoleText?.Invoke(text);
+            }
+        }
+        catch (Exception) { /* process went away */ }
+    }
+
+    private void ReadStdout(PseudoConsoleProcess p, int gen)
     {
         try
         {
@@ -169,7 +209,7 @@ public sealed class PowerShellSession : IDisposable
         catch (Exception) { /* process went away */ }
     }
 
-    private void ReadStderr(Process p, int gen)
+    private void ReadStderr(PseudoConsoleProcess p, int gen)
     {
         try
         {
@@ -250,7 +290,7 @@ public sealed class PowerShellSession : IDisposable
 
     private void Kill()
     {
-        Process? p;
+        PseudoConsoleProcess? p;
         NamedPipeServerStream? pipe;
         lock (_sync)
         {
@@ -266,9 +306,7 @@ public sealed class PowerShellSession : IDisposable
         }
         _stopTimer?.Dispose();
         try { pipe?.Dispose(); } catch { }
-        if (p == null) return;
-        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
-        p.Dispose();
+        p?.Dispose(); // kills pwsh and everything it started
     }
 
     public void Dispose() => Kill();
