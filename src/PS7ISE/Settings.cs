@@ -1,0 +1,45 @@
+using System.IO;
+using System.Text.Json;
+
+namespace PS7ISE;
+
+/// <summary>User settings, stored in %APPDATA%\PS7ISE\settings.json.</summary>
+public sealed class Settings
+{
+    public double FontSize { get; set; } = 14;
+    public List<string> OpenFiles { get; set; } = new();
+    public double Width { get; set; } = 1200;
+    public double Height { get; set; } = 820;
+    public double? Left { get; set; }
+    public double? Top { get; set; }
+    public bool Maximized { get; set; }
+    public bool CheckForUpdatesOnStartup { get; set; } = true;
+    /// <summary>Optional full path to a specific pwsh.exe. Leave empty to use the newest installed version.</summary>
+    public string? PwshPath { get; set; }
+
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
+    public static string FilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PS7ISE", "settings.json");
+
+    public static Settings Load()
+    {
+        try
+        {
+            if (File.Exists(FilePath))
+                return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new Settings();
+        }
+        catch { }
+        return new Settings();
+    }
+
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, JsonOptions));
+        }
+        catch { }
+    }
+}

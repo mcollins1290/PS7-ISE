@@ -1,0 +1,75 @@
+# PowerShell 7 ISE
+
+A lightweight, ISE-style script editor for **PowerShell 7** on Windows. Open a script, press **F5**, and see the output underneath. No setup, no extensions.
+
+It always runs your scripts with the newest PowerShell 7 installed on your PC (stable releases are preferred over previews).
+
+## Install
+
+Download `PS7ISE-Setup-x.y.z.exe` from the [latest release](https://github.com/mcollins1290/PS7-ISE/releases/latest) and run it. It installs for your user only, with no admin prompt, and adds **PowerShell 7 ISE** to the Start Menu, so you can find it with Windows Search.
+
+Requirements: Windows 10/11 x64, [PowerShell 7](https://aka.ms/powershell), and the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
+
+### Updates
+
+The app checks for new versions at startup (you can turn this off under **Help**). You can also check yourself with **Help → Check for Updates**. When an update is available, one click downloads it, installs it, and reopens the app.
+
+## Features
+
+- Tabs, each with its own script (New, Open, Save, Save As, Close), plus drag and drop of files onto the window
+- PowerShell syntax highlighting, line numbers, Find (Ctrl+F), Go to Line (Ctrl+G)
+- **F5** runs the whole script; **F8** runs the selection, or the current line if nothing is selected
+- The console pane shows output with colors for errors, warnings, verbose output and `Write-Host -ForegroundColor`
+- A command box under the console for one-off commands (Up/Down for history, Shift+Enter for a new line)
+- Variables and functions stay in the session between runs, like the ISE
+- `Read-Host` and `Get-Credential` prompt you in a dialog
+- **Stop** (Ctrl+Break) stops the running script; **Restart PowerShell** starts a fresh session
+- Copy and paste in the editor, console and command box (right-click menus too); **Clear Console** with Ctrl+L or `cls`
+- Zoom with Ctrl+mouse wheel or Ctrl +/-
+- Optional "Edit with PowerShell 7 ISE" item in the right-click menu for `.ps1` files
+- Reopens the files you had open last time
+
+## Keyboard shortcuts
+
+| Action | Keys |
+| --- | --- |
+| Run script / run selection | F5 / F8 |
+| Stop | Ctrl+Break |
+| New / Open / Save / Save As | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S |
+| Close tab | Ctrl+W (or middle-click the tab) |
+| Find / Go to line | Ctrl+F / Ctrl+G |
+| Clear console | Ctrl+L |
+| Zoom in / out / reset | Ctrl+= / Ctrl+- / Ctrl+0 |
+
+## Profiles
+
+Your all-hosts profile (`Documents\PowerShell\profile.ps1`) is loaded. Console-only profiles (such as `Microsoft.PowerShell_profile.ps1`, which often loads PSReadLine) are not. For settings just for this editor, create `Documents\PowerShell\PS7ISE_profile.ps1`.
+
+## Limitations
+
+- No debugger (breakpoints/stepping) and no IntelliSense.
+- Progress bars (`Write-Progress`) are not shown.
+- Programs that need an interactive console window (e.g. `ssh` password prompts or full-screen tools) won't work in the console pane. Run those in Windows Terminal instead.
+- Confirmation prompts such as `-Confirm` fail rather than asking. Use `-Confirm:$false` or `-Force`.
+
+## Settings
+
+Settings are stored in `%APPDATA%\PS7ISE\settings.json`. To use a specific `pwsh.exe`, set `"PwshPath"` there.
+
+## Building
+
+Requires the .NET 10 SDK and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+
+```powershell
+./build.ps1                                   # builds publish\PS7ISE.exe and dist\PS7ISE-Setup-<version>.exe
+```
+
+### Releasing a new version
+
+1. Bump `<Version>` in `src/PS7ISE/PS7ISE.csproj`.
+2. Commit your changes.
+3. Run `./build.ps1 -Release -Notes "What changed"`. This tags the commit, pushes it, and publishes a GitHub release with the installer attached. Installed copies will offer the update.
+
+## How it works
+
+The app runs a `pwsh.exe` in the background and sends it your code. Inside `pwsh`, a small script ([Bootstrap.ps1](src/PS7ISE/Bootstrap.ps1)) runs each script in the global scope, merges all output streams, formats them the way the console does, and sends the results back. The editor is built with WPF and [AvalonEdit](https://github.com/icsharpcode/AvalonEdit).

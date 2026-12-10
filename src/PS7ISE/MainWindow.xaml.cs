@@ -1,0 +1,726 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace PS7ISE;
+
+public partial class MainWindow : Window
+{
+    private const string FileFilter = "PowerShell scripts (*.ps1;*.psm1;*.psd1)|*.ps1;*.psm1;*.psd1|All files (*.*)|*.*";
+    private const double DefaultFontSize = 14;
+
+    private readonly Settings _settings = Settings.Load();
+    private readonly OutputConsole _console;
+    private readonly ConcurrentQueue<Action> _uiQueue = new();
+    private readonly DispatcherTimer _drainTimer;
+    private readonly List<string> _history = new();
+    private int _historyIndex;
+    private bool _draining;
+    private PowerShellSession? _session;
+    private double _fontSize;
+
+    private IEnumerable<ScriptTab> AllTabs => Tabs.Items.OfType<TabItem>().Select(t => (ScriptTab)t.Tag);
+    private ScriptTab? CurrentTab => (Tabs.SelectedItem as TabItem)?.Tag as ScriptTab;
+
+    public MainWindow(string[] args)
+    {
+        InitializeComponent();
+
+        _fontSize = _settings.FontSize is >= 8 and <= 40 ? _settings.FontSize : DefaultFontSize;
+        Width = _settings.Width;
+        Height = _settings.Height;
+        if (_settings.Left is double l && _settings.Top is double t && IsOnScreen(l, t))
+        {
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = l;
+            Top = t;
+        }
+        else WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        if (_settings.Maximized) WindowState = WindowState.Maximized;
+
+        _console = new OutputConsole(OutputEditor);
+        ApplyFontSize();
+
+        _drainTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(40), DispatcherPriority.Background, (_, _) => Drain(), Dispatcher);
+        _drainTimer.Start();
+
+        PreviewKeyDown += Window_PreviewKeyDown;
+        PreviewDragOver += Window_PreviewDragOver;
+        PreviewDrop += Window_PreviewDrop;
+        Closing += Window_Closing;
+        OutputEditor.PreviewMouseWheel += Zoom_MouseWheel;
+
+        foreach (var f in _settings.OpenFiles.Where(File.Exists)) OpenFile(f, quiet: true);
+        foreach (var f in args.Where(File.Exists)) OpenFile(f, quiet: true);
+        if (Tabs.Items.Count == 0) NewTab();
+
+        AutoUpdateMenuItem.IsChecked = _settings.CheckForUpdatesOnStartup;
+        UpdateTitle();
+
+        Loaded += (_, _) =>
+        {
+            StartSession();
+            if (_settings.CheckForUpdatesOnStartup)
+                _ = CheckForUpdatesAsync(interactive: false);
+        };
+    }
+
+    // ------------------------------------------------------------------ updates
+
+    private UpdateInfo? _pendingUpdate;
+    private bool _updating;
+
+    private async Task CheckForUpdatesAsync(bool interactive)
+    {
+        try
+        {
+            if (interactive) StatusText.Text = "Checking for updates...";
+            var info = await Updater.CheckAsync();
+            if (info == null)
+            {
+                if (interactive)
+                {
+                    StatusText.Text = "Ready";
+                    MessageBox.Show(this, $"You have the latest version ({AppInfo.VersionText}).", "Check for Updates",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                return;
+            }
+            _pendingUpdate = info;
+            UpdateLinkText.Text = $"Update available: v{info.Version}";
+            UpdateLink.Visibility = Visibility.Visible;
+            if (interactive)
+            {
+                StatusText.Text = "Ready";
+                await OfferUpdateAsync(info);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (interactive)
+            {
+                StatusText.Text = "Ready";
+                MessageBox.Show(this, $"Could not check for updates:\n{ex.Message}", "Check for Updates",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+    }
+
+    private async Task OfferUpdateAsync(UpdateInfo info)
+    {
+        if (_updating) return;
+        var notes = string.IsNullOrWhiteSpace(info.Notes) ? "" : "\n\nWhat's new:\n" + Truncate(info.Notes.Trim(), 900);
+        var answer = MessageBox.Show(this,
+            $"Version {info.Version} is available. You have {AppInfo.Version}.{notes}\n\n" +
+            "Install it now? PowerShell 7 ISE will close, update, and reopen.",
+            "Update Available", MessageBoxButton.YesNo, MessageBoxImage.Information);
+        if (answer != MessageBoxResult.Yes) return;
+
+        // Give the user a chance to save their work before the app closes.
+        foreach (var tab in AllTabs.ToList())
+            if (!ConfirmDiscard(tab)) return;
+
+        _updating = true;
+        try
+        {
+            var progress = new Progress<double>(p => StatusText.Text = $"Downloading update... {p:P0}");
+            var setup = await Updater.DownloadAsync(info, progress);
+            StatusText.Text = "Installing update...";
+            Updater.LaunchInstaller(setup);
+            _skipSaveCheck = true;
+            Close();
+        }
+        catch (Exception ex)
+        {
+            _updating = false;
+            StatusText.Text = "Ready";
+            if (MessageBox.Show(this, $"The update could not be installed:\n{ex.Message}\n\nOpen the download page instead?",
+                    "Update", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+                OpenUrl(info.PageUrl);
+        }
+    }
+
+    private bool _skipSaveCheck;
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
+
+    private static void OpenUrl(string url)
+    {
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch { }
+    }
+
+    private async void CheckUpdates_Click(object sender, RoutedEventArgs e) => await CheckForUpdatesAsync(interactive: true);
+
+    private async void UpdateLink_Click(object sender, RoutedEventArgs e)
+    {
+        if (_pendingUpdate != null) await OfferUpdateAsync(_pendingUpdate);
+    }
+
+    private void AutoUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.CheckForUpdatesOnStartup = AutoUpdateMenuItem.IsChecked;
+        _settings.Save();
+    }
+
+    private void GitHub_Click(object sender, RoutedEventArgs e) => OpenUrl(AppInfo.RepoUrl);
+
+    // ------------------------------------------------------------------ PowerShell session
+
+    private void StartSession()
+    {
+        StatusText.Text = "Looking for PowerShell 7...";
+        var overridePath = _settings.PwshPath;
+        Task.Run(() =>
+        {
+            string? path = !string.IsNullOrWhiteSpace(overridePath) && File.Exists(overridePath)
+                ? overridePath
+                : PowerShellSession.FindLatestPwsh();
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (path == null)
+                {
+                    StatusText.Text = "PowerShell 7 not found";
+                    _console.Append("PowerShell 7 (pwsh.exe) was not found on this computer.", true, OutputConsole.ErrorBrush);
+                    _console.Append("Install it from https://aka.ms/powershell, or run: winget install Microsoft.PowerShell", true, OutputConsole.InfoBrush);
+                    return;
+                }
+                var s = new PowerShellSession(path);
+                s.Output += (kind, text, newline, color) => _uiQueue.Enqueue(() =>
+                    _console.Append(text, newline, OutputConsole.BrushFor(kind, color)));
+                s.ClearRequested += () => _uiQueue.Enqueue(_console.Clear);
+                s.InputRequested += (prompt, mask) => _uiQueue.Enqueue(() => AnswerReadHost(prompt, mask));
+                s.StateChanged += () => _uiQueue.Enqueue(UpdateState);
+                _session = s;
+                try { s.Start(); }
+                catch (Exception ex)
+                {
+                    _console.Append($"Could not start {path}: {ex.Message}", true, OutputConsole.ErrorBrush);
+                }
+            });
+        });
+    }
+
+    private void Drain()
+    {
+        if (_draining || _uiQueue.IsEmpty) return;
+        _draining = true;
+        try
+        {
+            var doc = OutputEditor.Document;
+            doc.BeginUpdate();
+            try
+            {
+                int n = 0;
+                while (n++ < 5000 && _uiQueue.TryDequeue(out var action))
+                {
+                    action();
+                }
+            }
+            finally { doc.EndUpdate(); }
+            _console.TrimIfNeeded();
+            OutputEditor.ScrollToEnd();
+        }
+        finally { _draining = false; }
+    }
+
+    private void AnswerReadHost(string prompt, bool mask)
+    {
+        // Show everything printed before the prompt first.
+        OutputEditor.Document.EndUpdate();
+        try
+        {
+            OutputEditor.ScrollToEnd();
+            var answer = InputDialog.Show(this, "Read-Host", prompt, mask);
+            _console.EnsureNewLine();
+            if (answer == null)
+                _console.Append((prompt.Length > 0 ? prompt + ": " : "") + "(cancelled)", true, OutputConsole.InfoBrush);
+            else
+                _console.Append((prompt.Length > 0 ? prompt + ": " : "") + (mask ? new string('*', answer.Length) : answer), true, null);
+            _session?.SendInput(answer);
+        }
+        finally { OutputEditor.Document.BeginUpdate(); }
+    }
+
+    private void UpdateState()
+    {
+        var s = _session;
+        bool busy = s == null || s.IsBusy;
+        RunButton.IsEnabled = !busy;
+        RunSelectionButton.IsEnabled = !busy;
+        StopButton.IsEnabled = s is { IsBusy: true, IsReady: true };
+        if (s == null) return;
+        VersionText.Text = s.Version != null ? $"PowerShell {s.Version}" : "";
+        VersionText.ToolTip = s.PwshPath;
+        PromptText.Text = $"PS {s.Location}>";
+        StatusText.Text = !s.IsReady ? "Starting PowerShell..." : s.IsBusy ? "Running...  (Ctrl+Break to stop)" : "Ready";
+    }
+
+    private bool Execute(string code, string echo)
+    {
+        var s = _session;
+        if (s == null || !s.IsReady)
+        {
+            StatusText.Text = "PowerShell is still starting, try again in a moment.";
+            return false;
+        }
+        if (s.IsBusy)
+        {
+            StatusText.Text = "A script is already running. Stop it first (Ctrl+Break).";
+            return false;
+        }
+
+        Drain();
+        _console.EnsureNewLine();
+        var lines = echo.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+            _console.Append((i == 0 ? $"PS {s.Location}> " : ">> ") + lines[i], true, OutputConsole.EchoBrush);
+        OutputEditor.ScrollToEnd();
+
+        if (string.IsNullOrWhiteSpace(code)) return true;
+        return s.Run(code, OutputWidthInChars());
+    }
+
+    private int OutputWidthInChars()
+    {
+        var typeface = new Typeface(OutputEditor.FontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+        var ft = new FormattedText(new string('M', 20), CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
+            typeface, OutputEditor.FontSize, Brushes.Black, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+        double charWidth = ft.WidthIncludingTrailingWhitespace / 20;
+        double available = OutputEditor.ActualWidth - SystemParameters.VerticalScrollBarWidth - 16;
+        return Math.Clamp((int)(available / charWidth), 40, 1000);
+    }
+
+    private static string PsQuote(string s) => "'" + s.Replace("'", "''") + "'";
+
+    // ------------------------------------------------------------------ run commands
+
+    private void RunScript()
+    {
+        var tab = CurrentTab;
+        if (tab == null) return;
+        if (tab.FilePath != null)
+        {
+            if (tab.IsDirty && !Save(tab)) return;
+            Execute(". " + PsQuote(tab.FilePath), tab.FilePath);
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(tab.Editor.Text)) return;
+            Execute(tab.Editor.Text, tab.Title);
+        }
+    }
+
+    private void RunSelection()
+    {
+        var tab = CurrentTab;
+        if (tab == null) return;
+        string code = tab.Editor.SelectedText;
+        if (string.IsNullOrEmpty(code))
+        {
+            // Like the ISE: with nothing selected, run the current line.
+            var line = tab.Editor.Document.GetLineByNumber(tab.Editor.TextArea.Caret.Line);
+            code = tab.Editor.Document.GetText(line);
+        }
+        if (string.IsNullOrWhiteSpace(code)) return;
+        Execute(code, code);
+    }
+
+    private void StopScript()
+    {
+        if (_session is { IsBusy: true })
+        {
+            StatusText.Text = "Stopping...";
+            _session.Stop();
+        }
+    }
+
+    private void ClearConsole()
+    {
+        Drain();
+        _console.Clear();
+    }
+
+    // ------------------------------------------------------------------ tabs and files
+
+    private ScriptTab NewTab()
+    {
+        var tab = new ScriptTab(_fontSize, BuildEditorContextMenu());
+        tab.CloseRequested += t => CloseTab(t);
+        tab.StateChanged += _ => UpdateTitle();
+        tab.Editor.TextArea.Caret.PositionChanged += (_, _) => UpdateCaret();
+        tab.Editor.PreviewMouseWheel += Zoom_MouseWheel;
+        Tabs.Items.Add(tab.TabItem);
+        Tabs.SelectedItem = tab.TabItem;
+        FocusEditor();
+        return tab;
+    }
+
+    private ContextMenu BuildEditorContextMenu()
+    {
+        var menu = new ContextMenu();
+        void Add(string header, ICommand? cmd, string gesture, RoutedEventHandler? click = null)
+        {
+            var item = new MenuItem { Header = header, InputGestureText = gesture };
+            if (cmd != null) item.Command = cmd;
+            if (click != null) item.Click += click;
+            menu.Items.Add(item);
+        }
+        Add("Run _Selection", null, "F8", RunSelection_Click);
+        menu.Items.Add(new Separator());
+        Add("Cu_t", ApplicationCommands.Cut, "Ctrl+X");
+        Add("_Copy", ApplicationCommands.Copy, "Ctrl+C");
+        Add("_Paste", ApplicationCommands.Paste, "Ctrl+V");
+        menu.Items.Add(new Separator());
+        Add("Select _All", ApplicationCommands.SelectAll, "Ctrl+A");
+        Add("_Undo", ApplicationCommands.Undo, "Ctrl+Z");
+        Add("_Redo", ApplicationCommands.Redo, "Ctrl+Y");
+        return menu;
+    }
+
+    private void OpenFile(string path, bool quiet = false)
+    {
+        var full = Path.GetFullPath(path);
+        var existing = AllTabs.FirstOrDefault(t => string.Equals(t.FilePath, full, StringComparison.OrdinalIgnoreCase));
+        if (existing != null)
+        {
+            Tabs.SelectedItem = existing.TabItem;
+            return;
+        }
+        try
+        {
+            // Reuse an empty, untouched Untitled tab.
+            var cur = CurrentTab;
+            var tab = cur != null && cur.FilePath == null && !cur.IsDirty && cur.Editor.Document.TextLength == 0 ? cur : NewTab();
+            tab.Load(full);
+            Tabs.SelectedItem = tab.TabItem;
+            UpdateTitle();
+        }
+        catch (Exception ex)
+        {
+            if (!quiet) MessageBox.Show(this, $"Could not open {full}:\n{ex.Message}", "Open", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private bool Save(ScriptTab tab)
+    {
+        if (tab.FilePath == null) return SaveAs(tab);
+        try
+        {
+            tab.SaveTo(tab.FilePath);
+            StatusText.Text = $"Saved {tab.FilePath}";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Could not save {tab.FilePath}:\n{ex.Message}", "Save", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
+        }
+    }
+
+    private bool SaveAs(ScriptTab tab)
+    {
+        var dlg = new SaveFileDialog
+        {
+            Filter = FileFilter,
+            FileName = tab.Title,
+            DefaultExt = ".ps1",
+            AddExtension = true,
+        };
+        if (tab.FilePath != null) dlg.InitialDirectory = Path.GetDirectoryName(tab.FilePath);
+        if (dlg.ShowDialog(this) != true) return false;
+        try
+        {
+            tab.SaveTo(dlg.FileName);
+            StatusText.Text = $"Saved {tab.FilePath}";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Could not save {dlg.FileName}:\n{ex.Message}", "Save", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
+        }
+    }
+
+    /// <summary>Asks about unsaved changes. Returns false if the user cancelled.</summary>
+    private bool ConfirmDiscard(ScriptTab tab)
+    {
+        if (!tab.IsDirty) return true;
+        Tabs.SelectedItem = tab.TabItem;
+        var r = MessageBox.Show(this, $"Save changes to {tab.Title}?", "PowerShell 7 ISE",
+            MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+        return r switch
+        {
+            MessageBoxResult.Yes => Save(tab),
+            MessageBoxResult.No => true,
+            _ => false,
+        };
+    }
+
+    private void CloseTab(ScriptTab tab)
+    {
+        if (!ConfirmDiscard(tab)) return;
+        Tabs.Items.Remove(tab.TabItem);
+        if (Tabs.Items.Count == 0) NewTab();
+        UpdateTitle();
+    }
+
+    private void UpdateTitle()
+    {
+        var tab = CurrentTab;
+        var app = $"{AppInfo.Name} {AppInfo.VersionText}";
+        Title = tab == null ? app : $"{tab.Title}{(tab.IsDirty ? " *" : "")} - {app}";
+        UpdateCaret();
+    }
+
+    private void UpdateCaret()
+    {
+        var tab = CurrentTab;
+        if (tab == null) return;
+        var c = tab.Editor.TextArea.Caret;
+        CaretText.Text = $"Ln {c.Line}, Col {c.Column}";
+    }
+
+    private void FocusEditor()
+    {
+        var tab = CurrentTab;
+        if (tab != null)
+            Dispatcher.BeginInvoke(() => tab.Editor.TextArea.Focus(), DispatcherPriority.Input);
+    }
+
+    // ------------------------------------------------------------------ zoom
+
+    private void SetFontSize(double size)
+    {
+        _fontSize = Math.Clamp(size, 8, 40);
+        ApplyFontSize();
+    }
+
+    private void ApplyFontSize()
+    {
+        foreach (var t in AllTabs) t.Editor.FontSize = _fontSize;
+        OutputEditor.FontSize = _fontSize;
+        CommandBox.FontSize = _fontSize;
+        PromptText.FontSize = _fontSize;
+    }
+
+    private void Zoom_MouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (Keyboard.Modifiers != ModifierKeys.Control) return;
+        SetFontSize(_fontSize + (e.Delta > 0 ? 1 : -1));
+        e.Handled = true;
+    }
+
+    // ------------------------------------------------------------------ keyboard
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var mods = Keyboard.Modifiers;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        bool ctrl = mods == ModifierKeys.Control;
+        bool ctrlShift = mods == (ModifierKeys.Control | ModifierKeys.Shift);
+
+        if (key == Key.F5 && mods == ModifierKeys.None) RunScript();
+        else if (key == Key.F8 && mods == ModifierKeys.None) RunSelection();
+        else if (key == Key.Cancel || (key == Key.Pause && ctrl)) StopScript();
+        else if (ctrl && key == Key.N) NewTab();
+        else if (ctrl && key == Key.O) Open_Click(this, e);
+        else if (ctrl && key == Key.S) { if (CurrentTab is { } t) Save(t); }
+        else if (ctrlShift && key == Key.S) { if (CurrentTab is { } t) SaveAs(t); }
+        else if (ctrl && (key == Key.W || key == Key.F4)) { if (CurrentTab is { } t) CloseTab(t); }
+        else if (ctrl && key == Key.L) ClearConsole();
+        else if (ctrl && key == Key.G) GoToLine_Click(this, e);
+        else if (ctrl && (key == Key.OemPlus || key == Key.Add)) SetFontSize(_fontSize + 1);
+        else if (ctrl && (key == Key.OemMinus || key == Key.Subtract)) SetFontSize(_fontSize - 1);
+        else if (ctrl && (key == Key.D0 || key == Key.NumPad0)) SetFontSize(DefaultFontSize);
+        else return;
+        e.Handled = true;
+    }
+
+    private void CommandBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            e.Handled = true;
+            var text = CommandBox.Text;
+            if (_session is not { IsReady: true, IsBusy: false })
+            {
+                Execute(text, text); // shows the reason in the status bar
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(text) && (_history.Count == 0 || _history[^1] != text))
+                _history.Add(text);
+            _historyIndex = _history.Count;
+            CommandBox.Clear();
+            if (text.Trim() is "cls" or "clear" or "Clear-Host")
+            {
+                ClearConsole();
+                return;
+            }
+            Execute(text, text);
+        }
+        else if (e.Key == Key.Up && Keyboard.Modifiers == ModifierKeys.None &&
+                 CommandBox.GetLineIndexFromCharacterIndex(CommandBox.CaretIndex) == 0 && _history.Count > 0)
+        {
+            e.Handled = true;
+            _historyIndex = Math.Max(0, _historyIndex - 1);
+            CommandBox.Text = _history[_historyIndex];
+            CommandBox.CaretIndex = CommandBox.Text.Length;
+        }
+        else if (e.Key == Key.Down && Keyboard.Modifiers == ModifierKeys.None &&
+                 CommandBox.GetLineIndexFromCharacterIndex(CommandBox.CaretIndex) >= CommandBox.LineCount - 1)
+        {
+            e.Handled = true;
+            _historyIndex = Math.Min(_history.Count, _historyIndex + 1);
+            CommandBox.Text = _historyIndex < _history.Count ? _history[_historyIndex] : "";
+            CommandBox.CaretIndex = CommandBox.Text.Length;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            CommandBox.Clear();
+            _historyIndex = _history.Count;
+        }
+    }
+
+    // ------------------------------------------------------------------ drag & drop
+
+    private void Window_PreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+    }
+
+    private void Window_PreviewDrop(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
+        {
+            foreach (var f in files.Where(File.Exists)) OpenFile(f);
+            e.Handled = true;
+        }
+    }
+
+    // ------------------------------------------------------------------ window lifetime
+
+    private void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        if (!_skipSaveCheck)
+        {
+            foreach (var tab in AllTabs.ToList())
+            {
+                if (!ConfirmDiscard(tab))
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+        }
+
+        _settings.FontSize = _fontSize;
+        _settings.OpenFiles = AllTabs.Where(t => t.FilePath != null).Select(t => t.FilePath!).ToList();
+        _settings.Maximized = WindowState == WindowState.Maximized;
+        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        _settings.Left = bounds.Left;
+        _settings.Top = bounds.Top;
+        _settings.Width = bounds.Width;
+        _settings.Height = bounds.Height;
+        _settings.Save();
+
+        _drainTimer.Stop();
+        _session?.Dispose();
+    }
+
+    private static bool IsOnScreen(double left, double top) =>
+        left >= SystemParameters.VirtualScreenLeft - 20 &&
+        top >= SystemParameters.VirtualScreenTop - 20 &&
+        left < SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - 100 &&
+        top < SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight - 100;
+
+    // ------------------------------------------------------------------ menu / toolbar handlers
+
+    private void New_Click(object sender, RoutedEventArgs e) => NewTab();
+
+    private void Open_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog { Filter = FileFilter, Multiselect = true };
+        if (CurrentTab?.FilePath is { } p) dlg.InitialDirectory = Path.GetDirectoryName(p);
+        if (dlg.ShowDialog(this) != true) return;
+        foreach (var f in dlg.FileNames) OpenFile(f);
+        FocusEditor();
+    }
+
+    private void Save_Click(object sender, RoutedEventArgs e) { if (CurrentTab is { } t) Save(t); }
+    private void SaveAs_Click(object sender, RoutedEventArgs e) { if (CurrentTab is { } t) SaveAs(t); }
+
+    private void SaveAll_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var t in AllTabs.Where(t => t.IsDirty).ToList())
+            if (!Save(t)) break;
+    }
+
+    private void CloseTab_Click(object sender, RoutedEventArgs e) { if (CurrentTab is { } t) CloseTab(t); }
+    private void Exit_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void Find_Click(object sender, RoutedEventArgs e) => CurrentTab?.Search.Open();
+
+    private void GoToLine_Click(object sender, RoutedEventArgs e)
+    {
+        var tab = CurrentTab;
+        if (tab == null) return;
+        int max = tab.Editor.Document.LineCount;
+        var answer = InputDialog.Show(this, "Go to Line", $"Line number (1 - {max}):", false, tab.Editor.TextArea.Caret.Line.ToString());
+        if (answer != null && int.TryParse(answer.Trim(), out int line))
+        {
+            line = Math.Clamp(line, 1, max);
+            tab.Editor.TextArea.Caret.Line = line;
+            tab.Editor.TextArea.Caret.Column = 1;
+            tab.Editor.ScrollToLine(line);
+            FocusEditor();
+        }
+    }
+
+    private void ZoomIn_Click(object sender, RoutedEventArgs e) => SetFontSize(_fontSize + 1);
+    private void ZoomOut_Click(object sender, RoutedEventArgs e) => SetFontSize(_fontSize - 1);
+    private void ZoomReset_Click(object sender, RoutedEventArgs e) => SetFontSize(DefaultFontSize);
+
+    private void Run_Click(object sender, RoutedEventArgs e) => RunScript();
+    private void RunSelection_Click(object sender, RoutedEventArgs e) => RunSelection();
+    private void Stop_Click(object sender, RoutedEventArgs e) => StopScript();
+    private void ClearConsole_Click(object sender, RoutedEventArgs e) => ClearConsole();
+
+    private void Restart_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session == null) { StartSession(); return; }
+        Drain();
+        _console.EnsureNewLine();
+        _console.Append("Restarting PowerShell (variables and functions are cleared)...", true, OutputConsole.InfoBrush);
+        _session.Restart();
+    }
+
+    private void About_Click(object sender, RoutedEventArgs e)
+    {
+        var s = _session;
+        MessageBox.Show(this,
+            $"{AppInfo.Name} {AppInfo.VersionText}\n\nA lightweight script editor for PowerShell 7.\n{AppInfo.RepoUrl}\n\n" +
+            $"PowerShell: {s?.Version ?? "not running"}\n{s?.PwshPath}\n\n" +
+            $"Settings: {Settings.FilePath}",
+            "About", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void Tabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (e.OriginalSource != Tabs) return;
+        UpdateTitle();
+        FocusEditor();
+    }
+}

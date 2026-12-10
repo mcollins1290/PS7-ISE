@@ -1,0 +1,316 @@
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace PS7ISE;
+
+public enum OutputKind { Output, Error, Warning, Verbose, Debug, Host, Echo, Info }
+
+/// <summary>
+/// Runs a long-lived pwsh.exe process and talks to it over stdin/stdout using the
+/// protocol defined in Bootstrap.ps1. Events are raised on background threads.
+/// </summary>
+public sealed class PowerShellSession : IDisposable
+{
+    private const char Marker = '\u001F';
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+
+    private Process? _process;
+    private int _generation;
+    private readonly object _sync = new();
+    private System.Threading.Timer? _stopTimer;
+
+    public string PwshPath { get; }
+    public string? Version { get; private set; }
+    public string Location { get; private set; } = "";
+    public bool IsBusy { get; private set; }
+    public bool IsReady { get; private set; }
+
+    /// <summary>kind, text, newline, Write-Host colour name (or null)</summary>
+    public event Action<OutputKind, string, bool, string?>? Output;
+    public event Action? ClearRequested;
+    /// <summary>prompt, mask input</summary>
+    public event Action<string, bool>? InputRequested;
+    public event Action? StateChanged;
+
+    public PowerShellSession(string pwshPath) => PwshPath = pwshPath;
+
+    public void Start()
+    {
+        string bootstrap;
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("PS7ISE.Bootstrap.ps1")!)
+        using (var r = new StreamReader(s))
+            bootstrap = r.ReadToEnd();
+        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(bootstrap));
+
+        var psi = new ProcessStartInfo(PwshPath, $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Utf8NoBom,
+            StandardErrorEncoding = Utf8NoBom,
+            StandardInputEncoding = Utf8NoBom,
+            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        };
+
+        int gen;
+        Process p;
+        lock (_sync)
+        {
+            gen = ++_generation;
+            IsReady = false;
+            IsBusy = true; // busy until the profile run finishes
+            p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            p.Exited += (_, _) => OnExited(gen);
+            p.Start();
+            p.StandardInput.AutoFlush = true;
+            _process = p;
+        }
+        StateChanged?.Invoke();
+
+        new Thread(() => ReadStdout(p, gen)) { IsBackground = true, Name = "pwsh-stdout" }.Start();
+        new Thread(() => ReadStderr(p, gen)) { IsBackground = true, Name = "pwsh-stderr" }.Start();
+    }
+
+    public bool Run(string code, int width)
+    {
+        lock (_sync)
+        {
+            if (_process == null || IsBusy) return false;
+            IsBusy = true;
+            Send($"R {Math.Max(40, width)} {Convert.ToBase64String(Encoding.UTF8.GetBytes(code))}");
+        }
+        StateChanged?.Invoke();
+        return true;
+    }
+
+    public void SendInput(string? text)
+    {
+        lock (_sync)
+            Send(text == null ? "X" : "I " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)));
+    }
+
+    /// <summary>Asks the script to stop; if it does not stop within a few seconds the session is restarted.</summary>
+    public void Stop()
+    {
+        int gen;
+        lock (_sync)
+        {
+            if (!IsBusy || _process == null) return;
+            gen = _generation;
+            Send("S");
+        }
+        _stopTimer?.Dispose();
+        _stopTimer = new System.Threading.Timer(_ =>
+        {
+            bool stuck;
+            lock (_sync) stuck = gen == _generation && IsBusy;
+            if (stuck)
+            {
+                Output?.Invoke(OutputKind.Warning, "The script did not respond to Stop. Restarting PowerShell (variables were cleared).", true, null);
+                Restart();
+            }
+        }, null, 3000, Timeout.Infinite);
+    }
+
+    public void Restart()
+    {
+        Kill();
+        Start();
+    }
+
+    private void Send(string line)
+    {
+        try { _process?.StandardInput.WriteLine(line); } catch (IOException) { } catch (InvalidOperationException) { }
+    }
+
+    private void ReadStdout(Process p, int gen)
+    {
+        try
+        {
+            string? line;
+            while ((line = p.StandardOutput.ReadLine()) != null)
+            {
+                if (gen != _generation) return;
+                HandleLine(line);
+            }
+        }
+        catch (Exception) { /* process went away */ }
+    }
+
+    private void ReadStderr(Process p, int gen)
+    {
+        try
+        {
+            string? line;
+            while ((line = p.StandardError.ReadLine()) != null)
+            {
+                if (gen != _generation) return;
+                Output?.Invoke(OutputKind.Error, line, true, null);
+            }
+        }
+        catch (Exception) { }
+    }
+
+    private void HandleLine(string line)
+    {
+        if (line.Length < 2 || line[0] != Marker)
+        {
+            Output?.Invoke(OutputKind.Output, line, true, null);
+            return;
+        }
+        string payload = line.Substring(2);
+        switch (line[1])
+        {
+            case 'O': Output?.Invoke(OutputKind.Output, payload, true, null); break;
+            case 'E': Output?.Invoke(OutputKind.Error, payload, true, null); break;
+            case 'W': Output?.Invoke(OutputKind.Warning, payload, true, null); break;
+            case 'V': Output?.Invoke(OutputKind.Verbose, payload, true, null); break;
+            case 'G': Output?.Invoke(OutputKind.Debug, payload, true, null); break;
+            case 'H':
+                {
+                    var m = Regex.Match(payload, @"^([^|]*)\|([01])\|(.*)$", RegexOptions.Singleline);
+                    if (m.Success)
+                        Output?.Invoke(OutputKind.Host, m.Groups[3].Value, m.Groups[2].Value == "0",
+                            m.Groups[1].Value.Length > 0 ? m.Groups[1].Value : null);
+                    else
+                        Output?.Invoke(OutputKind.Output, payload, true, null);
+                    break;
+                }
+            case 'P':
+                {
+                    bool mask = payload.StartsWith('1');
+                    string prompt = Encoding.UTF8.GetString(Convert.FromBase64String(payload.Substring(1)));
+                    InputRequested?.Invoke(prompt, mask);
+                    break;
+                }
+            case 'C': ClearRequested?.Invoke(); break;
+            case 'Y':
+                {
+                    int bar = payload.IndexOf('|');
+                    Version = bar >= 0 ? payload[..bar] : payload;
+                    if (bar >= 0) Location = payload[(bar + 1)..];
+                    StateChanged?.Invoke();
+                    break;
+                }
+            case 'D':
+                lock (_sync)
+                {
+                    Location = payload;
+                    IsBusy = false;
+                    IsReady = true;
+                }
+                _stopTimer?.Dispose();
+                StateChanged?.Invoke();
+                break;
+            default:
+                Output?.Invoke(OutputKind.Output, line, true, null);
+                break;
+        }
+    }
+
+    private void OnExited(int gen)
+    {
+        lock (_sync)
+            if (gen != _generation) return; // we killed it on purpose
+        Output?.Invoke(OutputKind.Warning, "The PowerShell process exited. Starting a new session.", true, null);
+        try { Start(); } catch (Exception ex) { Output?.Invoke(OutputKind.Error, ex.Message, true, null); }
+    }
+
+    private void Kill()
+    {
+        Process? p;
+        lock (_sync)
+        {
+            _generation++;
+            p = _process;
+            _process = null;
+            IsBusy = false;
+            IsReady = false;
+        }
+        _stopTimer?.Dispose();
+        if (p == null) return;
+        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        p.Dispose();
+    }
+
+    public void Dispose() => Kill();
+
+    // ---------------------------------------------------------------- pwsh discovery
+
+    /// <summary>Finds the newest installed PowerShell 7+ (stable releases preferred over previews).</summary>
+    public static string? FindLatestPwsh()
+    {
+        var candidates = new List<string>();
+        foreach (var root in new[]
+                 {
+                     Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                     Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                 })
+        {
+            var dir = Path.Combine(root, "PowerShell");
+            if (!Directory.Exists(dir)) continue;
+            foreach (var sub in Directory.GetDirectories(dir))
+            {
+                var exe = Path.Combine(sub, "pwsh.exe");
+                if (File.Exists(exe)) candidates.Add(exe);
+            }
+        }
+
+        // Microsoft Store install (app execution alias)
+        var alias = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Microsoft", "WindowsApps", "pwsh.exe");
+        if (File.Exists(alias)) candidates.Add(alias);
+
+        // Anything else on PATH (dotnet global tool, scoop, etc.)
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                var exe = Path.Combine(dir.Trim(), "pwsh.exe");
+                if (File.Exists(exe)) candidates.Add(exe);
+            }
+            catch { }
+        }
+
+        var distinct = candidates.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var probed = distinct
+            .AsParallel()
+            .Select(path => (path, ver: ProbeVersion(path)))
+            .Where(x => x.ver != null)
+            .ToList();
+
+        var best = probed
+            .OrderBy(x => x.ver!.Value.preview ? 1 : 0)
+            .ThenByDescending(x => x.ver!.Value.version)
+            .FirstOrDefault();
+        return best.path ?? distinct.FirstOrDefault();
+    }
+
+    private static (Version version, bool preview)? ProbeVersion(string exe)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(exe, "-Version")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+            });
+            if (p == null) return null;
+            var text = p.StandardOutput.ReadToEnd();
+            if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } }
+            var m = Regex.Match(text, @"(\d+)\.(\d+)\.(\d+)(-\S+)?");
+            if (!m.Success) return null;
+            var v = new Version(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value));
+            if (v.Major < 7) return null;
+            return (v, m.Groups[4].Success);
+        }
+        catch { return null; }
+    }
+}
