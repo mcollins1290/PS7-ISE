@@ -1,7 +1,11 @@
 # PS7ISE host bootstrap.
-# Runs inside pwsh.exe and talks to the ISE window over stdin/stdout.
+# Runs inside pwsh.exe and talks to the ISE window over a private named pipe (in) and stdout (out).
 #
-# Window -> pwsh (stdin, one message per line):
+# pwsh's own stdin is an empty, closed pipe. Programs started by a script inherit it, so a
+# program that asks a question (ssh/pscp host-key or password prompts, "set /p", etc.) reads
+# end-of-input straight away and fails with a message, instead of hanging forever.
+#
+# Window -> pwsh (named pipe $env:PS7ISE_PIPE, one message per line):
 #   R <width> <base64 code>   run code in the global scope
 #   I <base64 text>           answer to a Read-Host prompt
 #   X                         Read-Host prompt was cancelled
@@ -18,7 +22,6 @@ $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 
 $global:__ISE = [hashtable]::Synchronized(@{
@@ -152,13 +155,20 @@ Remove-Variable __iseP -ErrorAction Ignore
 "@
 $global:__ISE.Queue.Add('R 120 ' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($__iseProfileCode)))
 
-# Background reader: moves stdin lines into the queue so a stop request
+# Connect to the window's private pipe (only this Windows user can open it).
+$__isePipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $env:PS7ISE_PIPE,
+    [System.IO.Pipes.PipeDirection]::In, [System.IO.Pipes.PipeOptions]::CurrentUserOnly)
+$__isePipe.Connect(15000)
+$__isePipeReader = [System.IO.StreamReader]::new($__isePipe, [System.Text.UTF8Encoding]::new($false))
+Remove-Item Env:\PS7ISE_PIPE -ErrorAction Ignore
+
+# Background reader: moves pipe messages into the queue so a stop request
 # can arrive while a script is running.
 $__iseReader = [powershell]::Create()
 $null = $__iseReader.AddScript({
-    param($state)
+    param($state, $reader)
     while ($true) {
-        $line = [Console]::In.ReadLine()
+        $line = $reader.ReadLine()
         if ($null -eq $line) { $state.Queue.CompleteAdding(); break }
         if ($line -eq 'S') {
             $state.Stopping = $true
@@ -168,7 +178,7 @@ $null = $__iseReader.AddScript({
         }
         $state.Queue.Add($line)
     }
-}).AddArgument($global:__ISE)
+}).AddArgument($global:__ISE).AddArgument($__isePipeReader)
 $null = $__iseReader.BeginInvoke()
 
 [Console]::Out.WriteLine("$([char]0x1F)Y$($PSVersionTable.PSVersion)|$((Get-Location).Path)")

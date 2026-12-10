@@ -56,7 +56,8 @@ Your all-hosts profile (`Documents\PowerShell\profile.ps1`) is loaded. Console-o
 
 - No debugger (breakpoints/stepping) and no IntelliSense.
 - Progress bars (`Write-Progress`) are not shown.
-- Programs that need an interactive console window (e.g. `ssh` password prompts or full-screen tools) won't work in the console pane. Run those in Windows Terminal instead.
+- Programs that need an interactive console window (e.g. `ssh`/`pscp` host-key or password prompts, or full-screen tools) can't be answered in the console pane. They get an empty input, so they stop with an error instead of hanging. Answer the prompt once in Windows Terminal (for example to cache a host key), or use options like `pscp -batch` and key-based login.
+- While a script runs, the status bar shows how long it has been running, and the console notes when there has been no output for 20 seconds.
 - Confirmation prompts such as `-Confirm` fail rather than asking. Use `-Confirm:$false` or `-Force`.
 
 ## Settings

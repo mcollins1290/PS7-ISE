@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -9,8 +10,10 @@ namespace PS7ISE;
 public enum OutputKind { Output, Error, Warning, Verbose, Debug, Host, Echo, Info }
 
 /// <summary>
-/// Runs a long-lived pwsh.exe process and talks to it over stdin/stdout using the
-/// protocol defined in Bootstrap.ps1. Events are raised on background threads.
+/// Runs a long-lived pwsh.exe process and talks to it using the protocol defined in
+/// Bootstrap.ps1: messages go in over a private named pipe and results come back on stdout.
+/// pwsh's stdin is closed straight away, so programs a script starts can't block waiting
+/// for input that can never arrive. Events are raised on background threads.
 /// </summary>
 public sealed class PowerShellSession : IDisposable
 {
@@ -18,6 +21,9 @@ public sealed class PowerShellSession : IDisposable
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
     private Process? _process;
+    private NamedPipeServerStream? _pipe;
+    private StreamWriter? _pipeWriter;
+    private Task? _pipeConnected;
     private int _generation;
     private readonly object _sync = new();
     private System.Threading.Timer? _stopTimer;
@@ -54,9 +60,14 @@ public sealed class PowerShellSession : IDisposable
             RedirectStandardError = true,
             StandardOutputEncoding = Utf8NoBom,
             StandardErrorEncoding = Utf8NoBom,
-            StandardInputEncoding = Utf8NoBom,
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
         };
+
+        // Private pipe for window -> pwsh messages. CurrentUserOnly limits it to this Windows user.
+        var pipeName = $"PS7ISE-{Environment.ProcessId}-{Guid.NewGuid():N}";
+        var pipe = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        psi.Environment["PS7ISE_PIPE"] = pipeName;
 
         int gen;
         Process p;
@@ -65,10 +76,15 @@ public sealed class PowerShellSession : IDisposable
             gen = ++_generation;
             IsReady = false;
             IsBusy = true; // busy until the profile run finishes
+            _pipe = pipe;
+            _pipeWriter = null; // created once pwsh has connected (see Send)
+            _pipeConnected = pipe.WaitForConnectionAsync();
             p = new Process { StartInfo = psi, EnableRaisingEvents = true };
             p.Exited += (_, _) => OnExited(gen);
             p.Start();
-            p.StandardInput.AutoFlush = true;
+            // Leave pwsh (and every program it starts) with an empty input: anything that
+            // tries to ask a question gets "end of input" at once instead of waiting forever.
+            p.StandardInput.Close();
             _process = p;
         }
         StateChanged?.Invoke();
@@ -126,7 +142,17 @@ public sealed class PowerShellSession : IDisposable
 
     private void Send(string line)
     {
-        try { _process?.StandardInput.WriteLine(line); } catch (IOException) { } catch (InvalidOperationException) { }
+        try
+        {
+            if (_process == null || _pipe == null || _pipeConnected == null) return;
+            // pwsh connects to the pipe as soon as it starts; normally this doesn't wait at all.
+            if (!_pipeConnected.Wait(TimeSpan.FromSeconds(15))) return;
+            _pipeWriter ??= new StreamWriter(_pipe, Utf8NoBom) { AutoFlush = true, NewLine = "\n" };
+            _pipeWriter.WriteLine(line);
+        }
+        catch (IOException) { }
+        catch (InvalidOperationException) { } // includes ObjectDisposedException
+        catch (AggregateException) { }
     }
 
     private void ReadStdout(Process p, int gen)
@@ -225,15 +251,21 @@ public sealed class PowerShellSession : IDisposable
     private void Kill()
     {
         Process? p;
+        NamedPipeServerStream? pipe;
         lock (_sync)
         {
             _generation++;
             p = _process;
             _process = null;
+            pipe = _pipe;
+            _pipe = null;
+            _pipeWriter = null;
+            _pipeConnected = null;
             IsBusy = false;
             IsReady = false;
         }
         _stopTimer?.Dispose();
+        try { pipe?.Dispose(); } catch { }
         if (p == null) return;
         try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
         p.Dispose();

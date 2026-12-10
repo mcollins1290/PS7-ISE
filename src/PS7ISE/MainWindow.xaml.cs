@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private readonly OutputConsole _console;
     private readonly ConcurrentQueue<Action> _uiQueue = new();
     private readonly DispatcherTimer _drainTimer;
+    private readonly DispatcherTimer _runClock;
     private readonly List<string> _history = new();
     private int _historyIndex;
     private bool _draining;
@@ -51,6 +52,8 @@ public partial class MainWindow : Window
 
         _drainTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(40), DispatcherPriority.Background, (_, _) => Drain(), Dispatcher);
         _drainTimer.Start();
+        _runClock = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RunClock_Tick(), Dispatcher);
+        _runClock.Start();
 
         PreviewKeyDown += Window_PreviewKeyDown;
         PreviewDragOver += Window_PreviewDragOver;
@@ -231,7 +234,10 @@ public partial class MainWindow : Window
                 }
                 var s = new PowerShellSession(path);
                 s.Output += (kind, text, newline, color) => _uiQueue.Enqueue(() =>
-                    _console.Append(text, newline, OutputConsole.BrushFor(kind, color)));
+                {
+                    _lastOutput = DateTime.UtcNow;
+                    _console.Append(text, newline, OutputConsole.BrushFor(kind, color));
+                });
                 s.ClearRequested += () => _uiQueue.Enqueue(_console.Clear);
                 s.InputRequested += (prompt, mask) => _uiQueue.Enqueue(() => AnswerReadHost(prompt, mask));
                 s.StateChanged += () => _uiQueue.Enqueue(UpdateState);
@@ -282,6 +288,7 @@ public partial class MainWindow : Window
             else
                 _console.Append((prompt.Length > 0 ? prompt + ": " : "") + (mask ? new string('*', answer.Length) : answer), true, null);
             _session?.SendInput(answer);
+            _lastOutput = DateTime.UtcNow; // time spent in the dialog doesn't count as "quiet"
         }
         finally { OutputEditor.Document.BeginUpdate(); }
     }
@@ -297,7 +304,42 @@ public partial class MainWindow : Window
         VersionText.Text = s.Version != null ? $"PowerShell {s.Version}" : "";
         VersionText.ToolTip = s.PwshPath;
         PromptText.Text = $"PS {s.Location}>";
-        StatusText.Text = !s.IsReady ? "Starting PowerShell..." : s.IsBusy ? "Running...  (Ctrl+Break to stop)" : "Ready";
+        if (!s.IsBusy) _runStart = null;
+        StatusText.Text = !s.IsReady ? "Starting PowerShell..." : s.IsBusy ? RunningText() : "Ready";
+    }
+
+    // ------------------------------------------------------------------ running timer
+
+    private const int QuietHintSeconds = 20;
+    private DateTime? _runStart;
+    private DateTime _lastOutput;
+    private bool _quietHintShown;
+
+    private string RunningText()
+    {
+        if (_runStart is not { } start) return "Running...  (Ctrl+Break to stop)";
+        var elapsed = DateTime.UtcNow - start;
+        var quiet = (int)(DateTime.UtcNow - _lastOutput).TotalSeconds;
+        var text = $"Running {(int)elapsed.TotalMinutes}:{elapsed.Seconds:00}  (Ctrl+Break to stop)";
+        if (quiet >= QuietHintSeconds) text += $"  -  no output for {quiet}s";
+        return text;
+    }
+
+    /// <summary>Called every second: updates the running time and warns once if a run goes quiet.</summary>
+    private void RunClock_Tick()
+    {
+        if (_session is not { IsBusy: true, IsReady: true } || _runStart == null) return;
+        StatusText.Text = RunningText();
+        if (!_quietHintShown && (DateTime.UtcNow - _lastOutput).TotalSeconds >= QuietHintSeconds)
+        {
+            _quietHintShown = true;
+            Drain();
+            _console.EnsureNewLine();
+            _console.Append($"(Still running, no output for {QuietHintSeconds} seconds. That's normal for slow commands. " +
+                            "If you expected it to finish, it may be waiting for something; press Stop (Ctrl+Break) to cancel it.)",
+                true, OutputConsole.InfoBrush);
+            OutputEditor.ScrollToEnd();
+        }
     }
 
     private bool Execute(string code, string echo)
@@ -322,6 +364,9 @@ public partial class MainWindow : Window
         OutputEditor.ScrollToEnd();
 
         if (string.IsNullOrWhiteSpace(code)) return true;
+        _runStart = DateTime.UtcNow;
+        _lastOutput = DateTime.UtcNow;
+        _quietHintShown = false;
         return s.Run(code, OutputWidthInChars());
     }
 
@@ -674,6 +719,7 @@ public partial class MainWindow : Window
         _settings.Save();
 
         _drainTimer.Stop();
+        _runClock.Stop();
         _session?.Dispose();
 
         if (_relaunchAfterClose != null)
