@@ -262,6 +262,17 @@ public sealed class PowerShellSession : IDisposable
             }
         }
 
+        // A copy placed next to this app (handy for the portable build): .\PowerShell\pwsh.exe or .\pwsh\pwsh.exe
+        foreach (var sub in new[] { "PowerShell", "pwsh" })
+        {
+            var exe = Path.Combine(AppContext.BaseDirectory, sub, "pwsh.exe");
+            if (File.Exists(exe)) candidates.Add(exe);
+        }
+
+        // dotnet global tool
+        var tool = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet", "tools", "pwsh.exe");
+        if (File.Exists(tool)) candidates.Add(tool);
+
         // Microsoft Store install (app execution alias)
         var alias = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Microsoft", "WindowsApps", "pwsh.exe");
@@ -292,7 +303,8 @@ public sealed class PowerShellSession : IDisposable
         return best.path ?? distinct.FirstOrDefault();
     }
 
-    private static (Version version, bool preview)? ProbeVersion(string exe)
+    /// <summary>Runs "pwsh -Version" and returns the version, or null if it isn't PowerShell 7+.</summary>
+    public static (Version version, bool preview)? ProbeVersion(string exe)
     {
         try
         {

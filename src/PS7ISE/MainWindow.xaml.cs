@@ -139,6 +139,7 @@ public partial class MainWindow : Window
         var answer = MessageBox.Show(this,
             $"Version {info.Version} is available. You have {AppInfo.Version}.{notes}\n\n" +
             "Install it now? PowerShell 7 ISE will close, update, and reopen.",
+            // (the portable build replaces its own exe; the installed build runs the setup program)
             "Update Available", MessageBoxButton.YesNo, MessageBoxImage.Information);
         if (answer != MessageBoxResult.Yes) return;
 
@@ -150,9 +151,17 @@ public partial class MainWindow : Window
         try
         {
             var progress = new Progress<double>(p => StatusText.Text = $"Downloading update... {p:P0}");
-            var setup = await Updater.DownloadAsync(info, progress);
+            var download = await Updater.DownloadAsync(info, progress);
             StatusText.Text = "Installing update...";
-            Updater.LaunchInstaller(setup);
+            if (AppInfo.IsPortable)
+            {
+                // Swap the exe in place, then start the new one once settings are saved (see Window_Closing).
+                _relaunchAfterClose = Updater.ApplyPortableUpdate(download);
+            }
+            else
+            {
+                Updater.LaunchInstaller(download);
+            }
             _skipSaveCheck = true;
             Close();
         }
@@ -167,6 +176,7 @@ public partial class MainWindow : Window
     }
 
     private bool _skipSaveCheck;
+    private string? _relaunchAfterClose;
 
     private async Task ShowUpdatedNoticeAsync()
     {
@@ -215,7 +225,8 @@ public partial class MainWindow : Window
                 {
                     StatusText.Text = "PowerShell 7 not found";
                     _console.Append("PowerShell 7 (pwsh.exe) was not found on this computer.", true, OutputConsole.ErrorBrush);
-                    _console.Append("Install it from https://aka.ms/powershell, or run: winget install Microsoft.PowerShell", true, OutputConsole.InfoBrush);
+                    _console.Append("Install it from the Microsoft Store (\"PowerShell\", no admin rights needed) or from https://aka.ms/powershell.", true, OutputConsole.InfoBrush);
+                    _console.Append("If you already have pwsh.exe somewhere (for example an unzipped copy), choose it with Run > Choose PowerShell.", true, OutputConsole.InfoBrush);
                     return;
                 }
                 var s = new PowerShellSession(path);
@@ -501,7 +512,7 @@ public partial class MainWindow : Window
     private void UpdateTitle()
     {
         var tab = CurrentTab;
-        var app = $"{AppInfo.Name} {AppInfo.VersionText}";
+        var app = AppInfo.DisplayName;
         Title = tab == null ? app : $"{tab.Title}{(tab.IsDirty ? " *" : "")} - {app}";
         UpdateCaret();
     }
@@ -664,6 +675,16 @@ public partial class MainWindow : Window
 
         _drainTimer.Stop();
         _session?.Dispose();
+
+        if (_relaunchAfterClose != null)
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_relaunchAfterClose) { UseShellExecute = false }); }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"The update was installed, but PowerShell 7 ISE could not be restarted:\n{ex.Message}\n\nPlease start it again.",
+                    AppInfo.Name, MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
     }
 
     private static bool IsOnScreen(double left, double top) =>
@@ -758,11 +779,51 @@ public partial class MainWindow : Window
         _session.Restart();
     }
 
+    private void ChoosePwsh_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "Choose the PowerShell 7 program (pwsh.exe)",
+            Filter = "PowerShell (pwsh.exe)|pwsh.exe|Programs (*.exe)|*.exe",
+        };
+        if (_session?.PwshPath is { } cur && File.Exists(cur)) dlg.InitialDirectory = Path.GetDirectoryName(cur);
+        if (dlg.ShowDialog(this) != true) return;
+
+        var ver = PowerShellSession.ProbeVersion(dlg.FileName);
+        if (ver == null)
+        {
+            MessageBox.Show(this, $"{dlg.FileName} doesn't look like PowerShell 7 or later.", "Choose PowerShell",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        _settings.PwshPath = dlg.FileName;
+        _settings.Save();
+        SwitchPowerShell($"Switching to PowerShell {ver.Value.version} ({dlg.FileName})...");
+    }
+
+    private void UseNewestPwsh_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.PwshPath = null;
+        _settings.Save();
+        SwitchPowerShell("Switching to the newest installed PowerShell...");
+    }
+
+    private void SwitchPowerShell(string message)
+    {
+        Drain();
+        _console.EnsureNewLine();
+        _console.Append(message + " (variables and functions are cleared)", true, OutputConsole.InfoBrush);
+        _session?.Dispose();
+        _session = null;
+        UpdateState();
+        StartSession();
+    }
+
     private void About_Click(object sender, RoutedEventArgs e)
     {
         var s = _session;
         MessageBox.Show(this,
-            $"{AppInfo.Name} {AppInfo.VersionText}\n\nA lightweight script editor for PowerShell 7.\n{AppInfo.RepoUrl}\n\n" +
+            $"{AppInfo.DisplayName}\n\nA lightweight script editor for PowerShell 7.\n{AppInfo.RepoUrl}\n\n" +
             $"PowerShell: {s?.Version ?? "not running"}\n{s?.PwshPath}\n\n" +
             $"Settings: {Settings.FilePath}",
             "About", MessageBoxButton.OK, MessageBoxImage.Information);

@@ -18,9 +18,19 @@ public static class AppInfo
 
     public static string VersionText => $"v{Version}";
 
-    /// <summary>True when running from the installed location (updates are installed with the setup program).</summary>
-    public static bool IsInstalled =>
-        File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe"));
+    /// <summary>Name and version for the title bar, e.g. "PowerShell 7 ISE v1.2.0 (Portable)".</summary>
+    public static string DisplayName => $"{Name} {VersionText}{(IsPortable ? " (Portable)" : "")}";
+
+    /// <summary>The marker file shipped in the portable zip.</summary>
+    public const string PortableMarker = "PS7ISE.portable";
+
+    /// <summary>
+    /// True for the portable build: settings live next to the exe and updates replace the exe
+    /// in place instead of running the installer.
+    /// </summary>
+    public static bool IsPortable { get; } = File.Exists(Path.Combine(AppContext.BaseDirectory, PortableMarker));
+
+    public static string ExePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "PS7ISE.exe");
 }
 
 public sealed record UpdateInfo(Version Version, string Tag, string Notes, string DownloadUrl, string AssetName, string PageUrl);
@@ -53,12 +63,14 @@ public static class Updater
         latest = new Version(latest.Major, latest.Minor, Math.Max(0, latest.Build));
         if (latest <= AppInfo.Version) return null;
 
+        // The installed app updates with the setup program; the portable app with the portable zip.
+        var (prefix, ext) = AppInfo.IsPortable ? ("PS7ISE-Portable", ".zip") : ("PS7ISE-Setup", ".exe");
         string? assetUrl = null, assetName = null;
         foreach (var a in root.GetProperty("assets").EnumerateArray())
         {
             var name = a.GetProperty("name").GetString() ?? "";
-            if (name.StartsWith("PS7ISE-Setup", StringComparison.OrdinalIgnoreCase) &&
-                name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                name.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
             {
                 assetName = name;
                 assetUrl = a.GetProperty("browser_download_url").GetString();
@@ -96,6 +108,66 @@ public static class Updater
             }
         }
         return path;
+    }
+
+    /// <summary>
+    /// Portable update: unpacks the downloaded zip and swaps the files next to the running exe.
+    /// Windows allows renaming a running exe, so the current one is renamed to *.old (deleted on
+    /// the next start) and the new one is copied into place. Returns the exe to start afterwards.
+    /// </summary>
+    public static string ApplyPortableUpdate(string zipPath)
+    {
+        var exe = AppInfo.ExePath;
+        var dir = Path.GetDirectoryName(exe)!;
+
+        var extract = Path.Combine(Path.GetTempPath(), "PS7ISE-Update", "portable-" + Guid.NewGuid().ToString("N"));
+        System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, extract);
+        var newExe = Directory.GetFiles(extract, "PS7ISE.exe", SearchOption.AllDirectories).FirstOrDefault()
+                     ?? throw new InvalidOperationException("The download does not contain PS7ISE.exe.");
+        var newDir = Path.GetDirectoryName(newExe)!;
+
+        // Make sure we can write here before touching anything.
+        var probe = Path.Combine(dir, ".ps7ise-write-test");
+        try { File.WriteAllText(probe, ""); File.Delete(probe); }
+        catch (Exception ex) { throw new InvalidOperationException($"The folder {dir} is not writable.", ex); }
+
+        var old = exe + ".old";
+        if (File.Exists(old)) File.Delete(old);
+        File.Move(exe, old);
+        try
+        {
+            File.Copy(newExe, exe);
+            foreach (var f in Directory.GetFiles(newDir))
+            {
+                var name = Path.GetFileName(f);
+                if (name.Equals("PS7ISE.exe", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("settings.json", StringComparison.OrdinalIgnoreCase)) continue;
+                File.Copy(f, Path.Combine(dir, name), overwrite: true);
+            }
+        }
+        catch
+        {
+            // Put the original back so the app still starts.
+            try { if (File.Exists(exe)) File.Delete(exe); File.Move(old, exe); } catch { }
+            throw;
+        }
+        try { Directory.Delete(extract, true); } catch { }
+        return exe;
+    }
+
+    /// <summary>Removes the previous exe left behind by a portable update.</summary>
+    public static void CleanUpOldPortableExe()
+    {
+        var old = AppInfo.ExePath + ".old";
+        if (!File.Exists(old)) return;
+        Task.Run(async () =>
+        {
+            // The previous process may still be closing; retry for a few seconds.
+            for (int i = 0; i < 20; i++)
+            {
+                try { File.Delete(old); return; } catch { await Task.Delay(500); }
+            }
+        });
     }
 
     /// <summary>

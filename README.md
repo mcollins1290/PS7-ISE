@@ -10,6 +10,12 @@ Download `PS7ISE-Setup-x.y.z.exe` from the [latest release](https://github.com/m
 
 Requirements: Windows 10/11 x64, [PowerShell 7](https://aka.ms/powershell), and the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
 
+### Portable version (no install, no admin rights)
+
+Download `PS7ISE-Portable-x.y.z-win-x64.zip` from the [latest release](https://github.com/mcollins1290/PS7-ISE/releases/latest), unzip it anywhere you can write to (Documents, a USB stick), and run `PS7ISE.exe`. It includes .NET, so you don't need to install anything except PowerShell 7. Settings are kept in `settings.json` next to the exe. **Help → Check for Updates** replaces the exe in place.
+
+If you can't install PowerShell 7 the normal way, install **PowerShell** from the Microsoft Store (no admin rights needed). Or unzip the [PowerShell 7 zip](https://aka.ms/powershell-release?tag=stable) into a folder called `PowerShell` next to `PS7ISE.exe`. You can also pick any `pwsh.exe` with **Run → Choose PowerShell**.
+
 ### Updates
 
 The app checks for new versions at startup (you can turn this off under **Help**). You can also check yourself with **Help → Check for Updates**. When an update is available, one click downloads it, installs it, and reopens the app.
@@ -55,14 +61,14 @@ Your all-hosts profile (`Documents\PowerShell\profile.ps1`) is loaded. Console-o
 
 ## Settings
 
-Settings are stored in `%APPDATA%\PS7ISE\settings.json`. To use a specific `pwsh.exe`, set `"PwshPath"` there.
+Settings are stored in `%APPDATA%\PS7ISE\settings.json` (portable version: `settings.json` next to the exe). To use a specific `pwsh.exe`, choose **Run → Choose PowerShell**.
 
 ## Building
 
 Requires the .NET 10 SDK and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ```powershell
-./build.ps1                                   # builds publish\PS7ISE.exe and dist\PS7ISE-Setup-<version>.exe
+./build.ps1                                   # builds dist\PS7ISE-Setup-<version>.exe and dist\PS7ISE-Portable-<version>-win-x64.zip
 ```
 
 ### Releasing a new version

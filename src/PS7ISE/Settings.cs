@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace PS7ISE;
 
-/// <summary>User settings, stored in %APPDATA%\PS7ISE\settings.json.</summary>
+/// <summary>User settings, stored in settings.json (see <see cref="FilePath"/>).</summary>
 public sealed class Settings
 {
     public double FontSize { get; set; } = 14;
@@ -23,8 +23,10 @@ public sealed class Settings
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
-    public static string FilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PS7ISE", "settings.json");
+    /// <summary>Portable: next to the exe. Installed: %APPDATA%\PS7ISE.</summary>
+    public static string FilePath => AppInfo.IsPortable
+        ? Path.Combine(AppContext.BaseDirectory, "settings.json")
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PS7ISE", "settings.json");
 
     public static Settings Load()
     {

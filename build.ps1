@@ -3,7 +3,7 @@
     Builds PowerShell 7 ISE and its installer, and optionally publishes a GitHub release.
 
 .EXAMPLE
-    ./build.ps1                 # build publish\PS7ISE.exe and dist\PS7ISE-Setup-<version>.exe
+    ./build.ps1                 # build dist\PS7ISE-Setup-<version>.exe and dist\PS7ISE-Portable-<version>-win-x64.zip
 
 .EXAMPLE
     ./build.ps1 -Release -Notes "Added X and fixed Y"
@@ -26,7 +26,7 @@ Write-Host "Building PowerShell 7 ISE $version" -ForegroundColor Cyan
 $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
 if (-not $dotnet) { $dotnet = 'C:\Program Files\dotnet\dotnet.exe' }
 
-Remove-Item publish, dist -Recurse -Force -ErrorAction Ignore
+Remove-Item publish, publish-portable, dist -Recurse -Force -ErrorAction Ignore
 & $dotnet publish $csproj -c Release -r win-x64 --self-contained false `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o publish -nologo
 if ($LASTEXITCODE) { throw 'dotnet publish failed' }
@@ -44,6 +44,18 @@ if ($LASTEXITCODE) { throw 'Inno Setup failed' }
 $setup = "dist\PS7ISE-Setup-$version.exe"
 Write-Host "Installer: $setup" -ForegroundColor Green
 
+# Portable build: self-contained (includes .NET), so it runs without installing anything or admin rights.
+Remove-Item publish-portable -Recurse -Force -ErrorAction Ignore
+& $dotnet publish $csproj -c Release -r win-x64 --self-contained true `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
+    -p:DebugType=none -o publish-portable -nologo
+if ($LASTEXITCODE) { throw 'dotnet publish (portable) failed' }
+New-Item -ItemType File -Force 'publish-portable\PS7ISE.portable' | Out-Null
+Copy-Item 'installer\README-Portable.txt' 'publish-portable\README.txt'
+$portable = "dist\PS7ISE-Portable-$version-win-x64.zip"
+Compress-Archive -Path 'publish-portable\*' -DestinationPath $portable -CompressionLevel Optimal -Force
+Write-Host "Portable:  $portable ($([math]::Round((Get-Item $portable).Length / 1MB, 1)) MB)" -ForegroundColor Green
+
 if ($Release) {
     $tag = "v$version"
     if (git tag --list $tag) { throw "Tag $tag already exists. Bump <Version> in $csproj first." }
@@ -51,7 +63,7 @@ if ($Release) {
     git tag $tag
     git push origin HEAD $tag
     if (-not $Notes) { $Notes = "PowerShell 7 ISE $version" }
-    gh release create $tag $setup --title "PowerShell 7 ISE $version" --notes $Notes
+    gh release create $tag $setup $portable --title "PowerShell 7 ISE $version" --notes $Notes
     if ($LASTEXITCODE) { throw 'gh release create failed' }
     Write-Host "Released $tag" -ForegroundColor Green
 }

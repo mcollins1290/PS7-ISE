@@ -93,6 +93,9 @@
                 <Separator />
                 <MenuItem Header="_Clear Console" InputGestureText="Ctrl+L" Click="ClearConsole_Click" />
                 <MenuItem Header="Restart _PowerShell" Click="Restart_Click" />
+                <Separator />
+                <MenuItem Header="C_hoose PowerShell (pwsh.exe)..." Click="ChoosePwsh_Click" />
+                <MenuItem x:Name="UseNewestPwshItem" Header="Use _Newest Installed PowerShell" Click="UseNewestPwsh_Click" />
             </MenuItem>
             <MenuItem Header="_Help">
                 <MenuItem Header="Check for _Updates..." Click="CheckUpdates_Click" />

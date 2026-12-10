@@ -10,7 +10,7 @@
     <RootNamespace>PS7ISE</RootNamespace>
     <Product>PowerShell 7 ISE</Product>
     <!-- Bump this for each release; build.ps1 and the installer read it from here. -->
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>app.ico</ApplicationIcon>
