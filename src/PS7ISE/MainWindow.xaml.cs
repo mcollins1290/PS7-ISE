@@ -250,6 +250,8 @@ public partial class MainWindow : Window
                 s.ClearRequested += () => _uiQueue.Enqueue(_console.Clear);
                 s.InputRequested += (prompt, mask) => _uiQueue.Enqueue(() => AnswerReadHost(prompt, mask));
                 s.StateChanged += () => _uiQueue.Enqueue(UpdateState);
+                // Queued after the run's output, so the prompt always comes last.
+                s.RunFinished += () => _uiQueue.Enqueue(ShowIdlePrompt);
                 _session = s;
                 try { s.Start(); }
                 catch (Exception ex)
@@ -278,7 +280,7 @@ public partial class MainWindow : Window
             }
             finally { doc.EndUpdate(); }
             _console.TrimIfNeeded();
-            OutputEditor.ScrollToEnd();
+            ScrollConsoleToEnd();
         }
         finally { _draining = false; }
     }
@@ -289,7 +291,7 @@ public partial class MainWindow : Window
         OutputEditor.Document.EndUpdate();
         try
         {
-            OutputEditor.ScrollToEnd();
+            ScrollConsoleToEnd();
             var answer = InputDialog.Show(this, "Read-Host", prompt, mask);
             _console.EnsureNewLine();
             if (answer == null)
@@ -318,6 +320,7 @@ public partial class MainWindow : Window
             ? "A script is running. Type an answer for a program that is waiting and press Enter (Ctrl+D sends end of input)"
             : "Type a command and press Enter to run it (Shift+Enter for a new line, Up/Down for history)";
         if (!s.IsBusy) { _runStart = null; _consoleLineOpen = false; }
+
         StatusText.Text = !s.IsReady ? "Starting PowerShell..." : s.IsBusy ? RunningText() : "Ready";
     }
 
@@ -354,7 +357,7 @@ public partial class MainWindow : Window
                             "If a program is waiting for an answer, type it in the box below and press Enter; " +
                             "press Stop (Ctrl+Break) to cancel the script.)",
                 true, OutputConsole.InfoBrush);
-            OutputEditor.ScrollToEnd();
+            ScrollConsoleToEnd();
         }
     }
 
@@ -373,17 +376,32 @@ public partial class MainWindow : Window
         }
 
         Drain();
-        _console.EnsureNewLine();
+        // Like the ISE: the command goes on the waiting prompt line.
+        var prompt = PromptFor(s);
+        bool onPrompt = _console.TakeIdlePrompt(prompt);
+        if (!onPrompt) _console.EnsureNewLine();
         var lines = echo.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
         for (int i = 0; i < lines.Length; i++)
-            _console.Append((i == 0 ? $"PS {s.Location}> " : ">> ") + lines[i], true, OutputConsole.EchoBrush);
-        OutputEditor.ScrollToEnd();
+            _console.Append((i > 0 ? ">> " : onPrompt ? "" : prompt) + lines[i], true, OutputConsole.EchoBrush);
+        ScrollConsoleToEnd();
 
-        if (string.IsNullOrWhiteSpace(code)) return true;
+        if (string.IsNullOrWhiteSpace(code)) { ShowIdlePrompt(); return true; }
         _runStart = DateTime.UtcNow;
         _lastOutput = DateTime.UtcNow;
         _quietHintShown = false;
         return s.Run(code, OutputWidthInChars());
+    }
+
+    private void ScrollConsoleToEnd() => OutputEditor.ScrollToEnd();
+
+    private static string PromptFor(PowerShellSession s) => $"PS {s.Location}> ";
+
+    /// <summary>When nothing is running, ends the console with the prompt, like the ISE.</summary>
+    private void ShowIdlePrompt()
+    {
+        if (_session is not { IsReady: true, IsBusy: false } s) return;
+        _console.ShowIdlePrompt(PromptFor(s));
+        ScrollConsoleToEnd();
     }
 
     private int OutputWidthInChars()
@@ -444,6 +462,7 @@ public partial class MainWindow : Window
     {
         Drain();
         _console.Clear();
+        ShowIdlePrompt();
     }
 
     // ------------------------------------------------------------------ tabs and files

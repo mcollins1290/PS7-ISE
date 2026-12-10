@@ -32,6 +32,11 @@ public sealed class OutputConsole
     }
 
     private TextSegmentCollection<ColorSegment> _segments = new();
+    private int _promptEnd = -1;   // document length right after the idle prompt was written
+    private string _promptText = "";
+
+    /// <summary>True while the console ends with the idle "PS ...>" prompt.</summary>
+    public bool HasIdlePrompt => _promptEnd >= 0 && _promptEnd == Editor.Document.TextLength;
 
     public TextEditor Editor { get; }
 
@@ -70,7 +75,39 @@ public sealed class OutputConsole
         editor.TextArea.SelectionForeground = null;
         editor.TextArea.SelectionBorder = null;
         editor.TextArea.TextView.LineTransformers.Add(new Colorizer(this));
+
+        // Like a terminal: if you're looking at the newest output and the pane gets smaller
+        // (window resized, splitter dragged), keep the newest output in view.
+        var textView = editor.TextArea.TextView;
+        bool atBottom = true;
+        textView.ScrollOffsetChanged += (_, _) =>
+            atBottom = textView.VerticalOffset + textView.ActualHeight >= textView.DocumentHeight - 2;
+        editor.SizeChanged += (_, _) =>
+        {
+            if (atBottom) editor.Dispatcher.BeginInvoke(editor.ScrollToEnd, System.Windows.Threading.DispatcherPriority.Loaded);
+        };
         ApplyTheme();
+    }
+
+    /// <summary>Writes the idle prompt (like "PS C:\Users\me> ") at the end, to show nothing is running.</summary>
+    public void ShowIdlePrompt(string prompt)
+    {
+        if (HasIdlePrompt && _promptText == prompt) return;
+        EnsureNewLine();
+        Append(prompt, false, EchoBrush);
+        _promptText = prompt;
+        _promptEnd = Editor.Document.TextLength;
+    }
+
+    /// <summary>
+    /// If the console ends with this idle prompt, keeps it so the next text continues on the
+    /// same line (the command being run), the way the ISE shows it. Returns false otherwise.
+    /// </summary>
+    public bool TakeIdlePrompt(string prompt)
+    {
+        bool ok = HasIdlePrompt && _promptText == prompt;
+        _promptEnd = -1;
+        return ok;
     }
 
     public void ApplyTheme()
@@ -95,6 +132,12 @@ public sealed class OutputConsole
     public void Append(string text, bool newline, Brush? brush)
     {
         var doc = Editor.Document;
+        if (HasIdlePrompt)
+        {
+            // Output arrived while idle (e.g. from a background event): put it below the prompt.
+            _promptEnd = -1;
+            doc.Insert(doc.TextLength, "\n");
+        }
         int start = doc.TextLength;
         doc.Insert(start, newline ? text + "\n" : text);
         if (brush != null && text.Length > 0)
@@ -116,6 +159,7 @@ public sealed class OutputConsole
         var line = doc.GetLineByOffset(TrimChars);
         int cut = line.EndOffset + line.DelimiterLength;
         doc.Remove(0, cut);
+        if (_promptEnd >= 0) _promptEnd -= cut;
         var kept = new TextSegmentCollection<ColorSegment>();
         foreach (var s in _segments)
         {
@@ -130,6 +174,7 @@ public sealed class OutputConsole
     public void Clear()
     {
         _segments = new TextSegmentCollection<ColorSegment>();
+        _promptEnd = -1;
         Editor.Document.Text = "";
     }
 

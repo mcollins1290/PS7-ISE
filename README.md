@@ -31,6 +31,7 @@ The app checks for new versions at startup (you can turn this off under **Help**
 - `Read-Host` and `Get-Credential` prompt you in a dialog
 - Programs that ask questions while a script runs (for example `pscp`/`ssh` host keys and passwords, "Continue? (y/n)") can be answered: the box under the console becomes **Answer>**, so type the answer and press Enter. Ctrl+D sends "end of input".
 - The status bar shows how long a script has been running, and the console notes when there has been no output for 20 seconds
+- Like the ISE, the console ends with the `PS C:\...>` prompt when nothing is running, and the next command you run continues on that line
 - **Stop** (Ctrl+Break) stops the running script; **Restart PowerShell** starts a fresh session
 - Copy and paste in the editor, console and command box (right-click menus too); **Clear Console** with Ctrl+L or `cls`
 - Zoom with Ctrl+mouse wheel or Ctrl +/-

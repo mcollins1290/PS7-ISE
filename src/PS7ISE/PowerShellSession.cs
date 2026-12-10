@@ -44,6 +44,8 @@ public sealed class PowerShellSession : IDisposable
     /// <summary>prompt, mask input</summary>
     public event Action<string, bool>? InputRequested;
     public event Action? StateChanged;
+    /// <summary>A run (or the startup profile run) finished; raised after all of its output.</summary>
+    public event Action? RunFinished;
 
     public PowerShellSession(string pwshPath) => PwshPath = pwshPath;
 
@@ -273,6 +275,7 @@ public sealed class PowerShellSession : IDisposable
                 }
                 _stopTimer?.Dispose();
                 StateChanged?.Invoke();
+                RunFinished?.Invoke();
                 break;
             default:
                 Output?.Invoke(OutputKind.Output, line, true, null);
