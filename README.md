@@ -23,7 +23,7 @@ The app checks for new versions at startup (you can turn this off under **Help**
 ## Features
 
 - Tabs, each with its own script (New, Open, Save, Save As, Close), plus drag and drop of files onto the window
-- PowerShell syntax highlighting, line numbers, Find (Ctrl+F), Go to Line (Ctrl+G)
+- PowerShell syntax highlighting, line numbers, Go to Line (Ctrl+G)
 - **F5** runs the whole script; **F8** runs the selection, or the current line if nothing is selected
 - The console pane shows output with colors for errors, warnings, verbose output and `Write-Host -ForegroundColor`
 - A command box under the console for one-off commands (Up/Down for history, Shift+Enter for a new line)
@@ -32,6 +32,14 @@ The app checks for new versions at startup (you can turn this off under **Help**
 - Programs that ask questions while a script runs (for example `pscp`/`ssh` host keys and passwords, "Continue? (y/n)") can be answered: the box under the console becomes **Answer>**, so type the answer and press Enter. Ctrl+D sends "end of input".
 - The status bar shows how long a script has been running, and the console notes when there has been no output for 20 seconds
 - Like the ISE, the console ends with the `PS C:\...>` prompt when nothing is running, and the next command you run continues on that line
+- **Unsaved tab recovery**: after a crash, a Windows restart or an update, your tabs come back with their unsaved changes. Copies are kept, unencrypted, in a `recovery` folder next to `settings.json` and deleted when you close the app normally.
+- **Completion**: Tab (after text) or Ctrl+Space suggests commands, parameters, variables and file paths, in the editor and the command box. It's available when no script is running.
+- **Syntax errors** are underlined in red as you type. Hover to see the message, or click the count in the status bar to go to the first one.
+- **Find and replace**: Ctrl+F to find, Ctrl+H to replace, F3 / Shift+F3 for the next or previous match. Matches are highlighted, with options for case, whole words and regular expressions.
+- **Comment / uncomment** the selected lines, or the current one, with Ctrl+/.
+- **Recent files**: the last 10 are under File > Recent Files.
+- **Command history** is kept when you close the app. It's stored unencrypted in `history.jsonl` next to `settings.json`. Commands that look like they contain a password are left out, as is any command you start with a space. Turn it off or clear it in the Edit menu.
+- **Finished notification**: when something that ran for 10 seconds or more ends while you're in another window. Turn it off in the Run menu.
 - **Stop** (Ctrl+Break) stops the running script; **Restart PowerShell** starts a fresh session
 - Copy and paste in the editor, console and command box (right-click menus too); **Clear Console** with Ctrl+L or `cls`
 - Zoom with Ctrl+mouse wheel or Ctrl +/-
@@ -47,7 +55,8 @@ The app checks for new versions at startup (you can turn this off under **Help**
 | Stop | Ctrl+Break |
 | New / Open / Save / Save As | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S |
 | Close tab | Ctrl+W (or middle-click the tab) |
-| Find / Go to line | Ctrl+F / Ctrl+G |
+| Find / Replace / Go to line | Ctrl+F / Ctrl+H / Ctrl+G |
+| Comment / uncomment lines | Ctrl+/ |
 | Clear console | Ctrl+L |
 | Zoom in / out / reset | Ctrl+= / Ctrl+- / Ctrl+0 |
 

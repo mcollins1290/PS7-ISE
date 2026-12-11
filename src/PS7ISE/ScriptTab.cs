@@ -6,7 +6,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using ICSharpCode.AvalonEdit;
 using ICSharpCode.AvalonEdit.Highlighting;
-using ICSharpCode.AvalonEdit.Search;
 
 namespace PS7ISE;
 
@@ -18,19 +17,29 @@ public sealed class ScriptTab
 
     public TabItem TabItem { get; }
     public TextEditor Editor { get; }
-    public SearchPanel Search { get; }
+    public SyntaxMarkers Markers { get; }
+    /// <summary>When the text last changed, and which change the last syntax check was sent for / covers.</summary>
+    public DateTime LastEdit { get; set; } = DateTime.UtcNow;
+    public DateTime CheckSentEdit { get; set; }
+    public DateTime CheckedEdit { get; set; }
     public string? FilePath { get; private set; }
     public string UntitledName { get; }
     public bool IsDirty { get; private set; }
+    /// <summary>The file's timestamp when it was opened or last saved.</summary>
+    public DateTime? DiskTime { get; private set; }
 
     public string Title => FilePath != null ? Path.GetFileName(FilePath) : UntitledName;
 
     public event Action<ScriptTab>? CloseRequested;
     public event Action<ScriptTab>? StateChanged;
+    public event Action<ScriptTab>? TextChanged;
 
-    public ScriptTab(double fontSize, ContextMenu contextMenu)
+    public ScriptTab(double fontSize, ContextMenu contextMenu, string? untitledName = null)
     {
-        UntitledName = $"Untitled{++_untitledCounter}.ps1";
+        UntitledName = untitledName ?? $"Untitled{++_untitledCounter}.ps1";
+        // Don't hand out a restored tab's number again.
+        var m = System.Text.RegularExpressions.Regex.Match(UntitledName, @"^Untitled(\d{1,6})\.ps1$");
+        if (m.Success) _untitledCounter = Math.Max(_untitledCounter, int.Parse(m.Groups[1].Value));
         Editor = new TextEditor
         {
             FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
@@ -49,8 +58,8 @@ public sealed class ScriptTab
         Editor.Options.EnableHyperlinks = false;
         Editor.Options.EnableEmailHyperlinks = false;
         ApplyTheme();
-        Search = SearchPanel.Install(Editor);
-        Editor.TextChanged += (_, _) => { if (!IsDirty) { IsDirty = true; UpdateHeader(); } };
+        Markers = new SyntaxMarkers(Editor);
+        Editor.TextChanged += (_, _) => { if (!IsDirty) { IsDirty = true; UpdateHeader(); } TextChanged?.Invoke(this); };
 
         var close = new Button
         {
@@ -100,6 +109,7 @@ public sealed class ScriptTab
     {
         Editor.Load(path);
         FilePath = Path.GetFullPath(path);
+        DiskTime = ReadDiskTime();
         Editor.Document.UndoStack.ClearAll();
         IsDirty = false;
         UpdateHeader();
@@ -109,8 +119,28 @@ public sealed class ScriptTab
     {
         Editor.Save(path);
         FilePath = Path.GetFullPath(path);
+        DiskTime = ReadDiskTime();
         IsDirty = false;
         UpdateHeader();
+    }
+
+    /// <summary>Brings back a tab from the recovery copy. Text is null when the file had no unsaved changes.</summary>
+    public void Restore(string? path, string? text)
+    {
+        // Load the file first to pick up its encoding; undo then goes back to the saved version.
+        if (path != null)
+        {
+            try { Load(path); }
+            catch when (text != null) { FilePath = path; }
+        }
+        if (text != null && Editor.Text != text) Editor.Document.Text = text;
+        UpdateHeader();
+    }
+
+    private DateTime? ReadDiskTime()
+    {
+        try { return FilePath != null && File.Exists(FilePath) ? File.GetLastWriteTimeUtc(FilePath) : null; }
+        catch { return null; }
     }
 
     private void UpdateHeader()

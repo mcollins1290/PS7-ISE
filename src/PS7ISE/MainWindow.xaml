@@ -1,6 +1,7 @@
 <Window x:Class="PS7ISE.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:PS7ISE"
         xmlns:ae="http://icsharpcode.net/sharpdevelop/avalonedit"
         Title="PowerShell 7 ISE" Width="1200" Height="820"
         AllowDrop="True" Icon="app.ico">
@@ -55,6 +56,9 @@
             <MenuItem Header="_File">
                 <MenuItem Header="_New" InputGestureText="Ctrl+N" Click="New_Click" />
                 <MenuItem Header="_Open..." InputGestureText="Ctrl+O" Click="Open_Click" />
+                <MenuItem x:Name="RecentFilesMenu" Header="_Recent Files" SubmenuOpened="RecentFiles_SubmenuOpened">
+                    <MenuItem Header="(none yet)" IsEnabled="False" />
+                </MenuItem>
                 <MenuItem Header="_Save" InputGestureText="Ctrl+S" Click="Save_Click" />
                 <MenuItem Header="Save _As..." InputGestureText="Ctrl+Shift+S" Click="SaveAs_Click" />
                 <MenuItem Header="Save A_ll" Click="SaveAll_Click" />
@@ -73,7 +77,15 @@
                 <MenuItem Header="Select _All" Command="ApplicationCommands.SelectAll" InputGestureText="Ctrl+A" />
                 <Separator />
                 <MenuItem Header="_Find..." InputGestureText="Ctrl+F" Click="Find_Click" />
+                <MenuItem Header="R_eplace..." InputGestureText="Ctrl+H" Click="Replace_Click" />
                 <MenuItem Header="_Go to Line..." InputGestureText="Ctrl+G" Click="GoToLine_Click" />
+                <Separator />
+                <MenuItem Header="Co_mment / Uncomment Lines" InputGestureText="Ctrl+/" Click="ToggleComment_Click" />
+                <Separator />
+                <MenuItem x:Name="RememberHistoryItem" Header="Remember Command _History" IsCheckable="True"
+                          ToolTip="Keep the Up/Down history when the app closes. Commands that look like they contain a password are left out."
+                          Click="RememberHistory_Click" />
+                <MenuItem Header="C_lear Command History..." Click="ClearHistory_Click" />
             </MenuItem>
             <MenuItem Header="_View">
                 <MenuItem Header="Zoom _In" InputGestureText="Ctrl+Plus" Click="ZoomIn_Click" />
@@ -93,6 +105,9 @@
                 <Separator />
                 <MenuItem Header="_Clear Console" InputGestureText="Ctrl+L" Click="ClearConsole_Click" />
                 <MenuItem Header="Restart _PowerShell" Click="Restart_Click" />
+                <MenuItem x:Name="NotifyItem" Header="_Notify When Long Scripts Finish" IsCheckable="True"
+                          ToolTip="When a script that ran for 10 seconds or more ends while you're in another window"
+                          Click="Notify_Click" />
                 <Separator />
                 <MenuItem Header="C_hoose PowerShell (pwsh.exe)..." Click="ChoosePwsh_Click" />
                 <MenuItem x:Name="UseNewestPwshItem" Header="Use _Newest Installed PowerShell" Click="UseNewestPwsh_Click" />
@@ -172,6 +187,9 @@
             </StatusBarItem>
             <StatusBarItem HorizontalAlignment="Right">
                 <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="ErrorLink" Visibility="Collapsed" Margin="0,0,24,0">
+                        <Hyperlink Click="ErrorLink_Click" Foreground="#E5534B"><Run x:Name="ErrorLinkText" /></Hyperlink>
+                    </TextBlock>
                     <TextBlock x:Name="UpdateLink" Visibility="Collapsed" Margin="0,0,24,0">
                         <Hyperlink Click="UpdateLink_Click"><Run x:Name="UpdateLinkText" Text="Update available" /></Hyperlink>
                     </TextBlock>
@@ -189,8 +207,11 @@
                 <RowDefinition Height="2*" MinHeight="80" />
             </Grid.RowDefinitions>
 
-            <TabControl x:Name="Tabs" Grid.Row="0" Margin="4,4,4,0" Padding="0"
-                        SelectionChanged="Tabs_SelectionChanged" />
+            <DockPanel Grid.Row="0">
+                <local:FindBar x:Name="FindReplace" DockPanel.Dock="Top" />
+                <TabControl x:Name="Tabs" Margin="4,4,4,0" Padding="0"
+                            SelectionChanged="Tabs_SelectionChanged" />
+            </DockPanel>
 
             <GridSplitter Grid.Row="1" Height="6" HorizontalAlignment="Stretch" Background="Transparent"
                           ResizeDirection="Rows" ResizeBehavior="PreviousAndNext" />

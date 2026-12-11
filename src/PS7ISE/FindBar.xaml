@@ -1,0 +1,51 @@
+<UserControl x:Class="PS7ISE.FindBar"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             PreviewKeyDown="Bar_PreviewKeyDown">
+    <UserControl.Resources>
+        <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Margin" Value="4,0,0,0" />
+            <Setter Property="Padding" Value="10,4" />
+            <Setter Property="VerticalAlignment" Value="Stretch" />
+        </Style>
+        <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+            <Setter Property="Margin" Value="12,0,0,0" />
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+    </UserControl.Resources>
+    <Border BorderBrush="{DynamicResource Ise.ChromeBorder}" BorderThickness="0,0,0,1" Padding="8,6">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="300" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <TextBlock Text="Find" VerticalAlignment="Center" Margin="0,0,8,0" />
+            <TextBox x:Name="FindBox" Grid.Column="1" TextChanged="Pattern_Changed" AutomationProperties.Name="Find" />
+            <WrapPanel Grid.Column="2">
+                <Button Content="Previous" ToolTip="Previous match (Shift+F3)" Click="Previous_Click" />
+                <Button Content="Next" ToolTip="Next match (F3)" Click="Next_Click" />
+                <CheckBox x:Name="CaseBox" Content="Match case" Click="Pattern_Changed" />
+                <CheckBox x:Name="WordBox" Content="Whole word" Click="Pattern_Changed" />
+                <CheckBox x:Name="RegexBox" Content="Regex" ToolTip="Use regular expressions" Click="Pattern_Changed" />
+                <TextBlock x:Name="ResultText" VerticalAlignment="Center" Margin="14,0,0,0" Opacity="0.8" />
+            </WrapPanel>
+            <Button Grid.Column="3" Content="&#x2715;" ToolTip="Close (Esc)" VerticalAlignment="Top" Background="Transparent"
+                    BorderThickness="0" Click="Close_Click" AutomationProperties.Name="Close find" />
+
+            <TextBlock x:Name="ReplaceLabel" Grid.Row="1" Text="Replace" VerticalAlignment="Center" Margin="0,6,8,0" />
+            <TextBox x:Name="ReplaceBox" Grid.Row="1" Grid.Column="1" Margin="0,6,0,0" AutomationProperties.Name="Replace with" />
+            <WrapPanel x:Name="ReplaceButtons" Grid.Row="1" Grid.Column="2" Margin="0,6,0,0">
+                <Button Content="Replace" ToolTip="Replace this match and go to the next (Enter)" Click="Replace_Click" />
+                <Button x:Name="ReplaceAllButton" Content="Replace All" ToolTip="Replace every match in this tab" Click="ReplaceAll_Click" />
+            </WrapPanel>
+        </Grid>
+    </Border>
+</UserControl>

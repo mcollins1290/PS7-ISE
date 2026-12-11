@@ -10,12 +10,15 @@
 #   I <base64 text>           answer to a Read-Host prompt
 #   X                         Read-Host prompt was cancelled
 #   S                         stop the running script
+#   T <id> <caret> <base64 text>   suggest completions (only sent when idle)
+#   E <id> <base64 text>           check for syntax errors (any time; has its own thread)
 #
 # pwsh -> window (stdout, lines prefixed with char 0x1F + a kind letter):
 #   O output   E error   W warning   V verbose   G debug
 #   H<color>|<nonewline 0/1>|<text>   Write-Host
 #   P<mask 0/1><base64 prompt>        Read-Host request
 #   C clear console   Y<version>|<location> ready   D<location> run finished
+#   T<id>|<base64> completions   X<id>|<base64> syntax errors
 # Lines without the prefix are shown as plain output.
 
 $ErrorActionPreference = 'Continue'
@@ -26,6 +29,7 @@ if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 
 $global:__ISE = [hashtable]::Synchronized(@{
     Queue    = [System.Collections.Concurrent.BlockingCollection[string]]::new()
+    Check    = [System.Collections.Concurrent.BlockingCollection[string]]::new()
     Current  = $null
     Stopping = $false
     Width    = 120
@@ -176,19 +180,75 @@ $null = $__iseReader.AddScript({
             if ($cur) { try { $null = $cur.BeginStop($null, $null) } catch { } }
             continue
         }
+        if ($line.StartsWith('E ')) { $state.Check.Add($line); continue }
+        # Reset here, not when the run starts, so a Stop that arrives while the run is still queued counts.
+        if ($line.StartsWith('R ')) { $state.Stopping = $false }
         $state.Queue.Add($line)
     }
 }).AddArgument($global:__ISE).AddArgument($__isePipeReader)
 $null = $__iseReader.BeginInvoke()
 
+# Background syntax checker: parses scripts without running them, even while one is running.
+$__iseChecker = [powershell]::Create()
+$null = $__iseChecker.AddScript({
+    param($state)
+    while ($true) {
+        try { $line = $state.Check.Take() } catch { break }
+        $newer = $null
+        while ($state.Check.TryTake([ref]$newer)) { $line = $newer }
+        $p = $line.Split(' ', 3)
+        $out = ''
+        try {
+            $text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p[2]))
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+            $f = [string][char]0x1F
+            $items = foreach ($e in ($errors | Select-Object -First 50)) { "$($e.Extent.StartOffset)$f$($e.Extent.EndOffset)$f$($e.Message)" }
+            $out = $items -join [char]0x1E
+        }
+        catch { }
+        [Console]::Out.WriteLine("$([char]0x1F)X$($p[1])|" + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($out)))
+    }
+}).AddArgument($global:__ISE)
+$null = $__iseChecker.BeginInvoke()
+
 [Console]::Out.WriteLine("$([char]0x1F)Y$($PSVersionTable.PSVersion)|$((Get-Location).Path)")
 
 while ($true) {
     try { $__iseLine = $global:__ISE.Queue.Take() } catch { break }
+    if ($__iseLine.StartsWith('T ')) {
+        # Not in a function, so its variables don't show up as suggestions (the __ise ones are filtered out).
+        $__iseParts = $__iseLine.Split(' ', 4)
+        $__iseErrors = $global:Error.Count
+        $__iseOut = ''
+        $__isePs = [powershell]::Create([System.Management.Automation.RunspaceMode]::CurrentRunspace)
+        try {
+            $global:__ISE.Current = $__isePs
+            $__iseText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__iseParts[3]))
+            $__iseR = [System.Management.Automation.CommandCompletion]::CompleteInput($__iseText, [int]$__iseParts[2], $null, $__isePs)
+            $__iseF = [string][char]0x1F
+            $__iseOut = @(
+                "$($__iseR.ReplacementIndex)$__iseF$($__iseR.ReplacementLength)"
+                $__iseR.CompletionMatches.Where({ $_.ListItemText -notlike '__ise*' }, 'First', 300).ForEach({
+                    $__iseTip = [string]$_.ToolTip
+                    if ($__iseTip.Length -gt 400) { $__iseTip = $__iseTip.Substring(0, 400) }
+                    ($_.CompletionText, $_.ListItemText, [string]$_.ResultType, $__iseTip.Trim()) -join $__iseF
+                })
+            ) -join [char]0x1E
+        }
+        catch { }
+        finally {
+            $global:__ISE.Current = $null
+            $__isePs.Dispose()
+            # Completion can log errors of its own; keep them out of the user's $Error.
+            while ($global:Error.Count -gt $__iseErrors) { $global:Error.RemoveAt(0) }
+        }
+        [Console]::Out.WriteLine("$([char]0x1F)T$($__iseParts[1])|" + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($__iseOut)))
+        continue
+    }
     if (-not $__iseLine.StartsWith('R ')) { continue }
     $__iseParts = $__iseLine.Split(' ', 3)
     $global:__ISE.Width = [Math]::Max(40, [int]$__iseParts[1])
-    $global:__ISE.Stopping = $false
     $__iseCode = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__iseParts[2]))
     $__isePs = [powershell]::Create([System.Management.Automation.RunspaceMode]::CurrentRunspace)
     try {

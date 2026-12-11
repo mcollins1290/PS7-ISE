@@ -46,6 +46,11 @@ public sealed class PowerShellSession : IDisposable
     public event Action? StateChanged;
     /// <summary>A run (or the startup profile run) finished; raised after all of its output.</summary>
     public event Action? RunFinished;
+    /// <summary>The answer to <see cref="CheckSyntax"/>: its id, and the errors found.</summary>
+    public event Action<int, List<SyntaxError>>? SyntaxChecked;
+
+    private TaskCompletionSource<CompletionResult?>? _completion;
+    private int _completionId;
 
     public PowerShellSession(string pwshPath) => PwshPath = pwshPath;
 
@@ -55,19 +60,28 @@ public sealed class PowerShellSession : IDisposable
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("PS7ISE.Bootstrap.ps1")!)
         using (var r = new StreamReader(s))
             bootstrap = r.ReadToEnd();
-        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(bootstrap));
+        // The bootstrap is too long for the command line (32,767 characters), so it goes in an environment
+        // variable and the command line only has a short loader for it.
+        const string loader = "$__iseBoot = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:PS7ISE_BOOTSTRAP)); " +
+                              "Remove-Item Env:\\PS7ISE_BOOTSTRAP; . ([scriptblock]::Create($__iseBoot))";
+        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(loader));
 
         // Private pipe for window -> pwsh messages. CurrentUserOnly limits it to this Windows user.
         var pipeName = $"PS7ISE-{Environment.ProcessId}-{Guid.NewGuid():N}";
         var pipe = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        var env = new Dictionary<string, string> { ["PS7ISE_PIPE"] = pipeName };
+        var env = new Dictionary<string, string> 
+        {
+            ["PS7ISE_PIPE"] = pipeName,
+            ["PS7ISE_BOOTSTRAP"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(bootstrap)),
+        };
 
         int gen;
         PseudoConsoleProcess p;
         lock (_sync)
         {
             gen = ++_generation;
+            _completion?.TrySetResult(null);
             IsReady = false;
             IsBusy = true; // busy until the profile run finishes
             _pipe = pipe;
@@ -108,6 +122,62 @@ public sealed class PowerShellSession : IDisposable
         }
         StateChanged?.Invoke();
         return true;
+    }
+
+    /// <summary>Asks PowerShell for completions at the caret. Null if it's busy or the request was superseded.</summary>
+    public Task<CompletionResult?> CompleteAsync(string text, int caret)
+    {
+        lock (_sync)
+        {
+            if (_process == null || !IsReady || IsBusy) return Task.FromResult<CompletionResult?>(null);
+            _completion?.TrySetResult(null);
+            _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Send($"T {++_completionId} {caret} {Convert.ToBase64String(Encoding.UTF8.GetBytes(text))}");
+            return _completion.Task;
+        }
+    }
+
+    /// <summary>Checks a script for syntax errors without running it. Works while a script is running.</summary>
+    public void CheckSyntax(int id, string text)
+    {
+        lock (_sync)
+            if (IsReady) Send($"E {id} {Convert.ToBase64String(Encoding.UTF8.GetBytes(text))}");
+    }
+
+    // Replies are "<id>|<base64>"; the decoded text has records split by char 0x1E and fields by 0x1F.
+    private static (int Id, string[][] Records) ParseReply(string payload)
+    {
+        int bar = payload.IndexOf('|');
+        var text = Encoding.UTF8.GetString(Convert.FromBase64String(payload[(bar + 1)..]));
+        return (int.Parse(payload[..bar]),
+            text.Split('\u001E', StringSplitOptions.RemoveEmptyEntries).Select(r => r.Split('\u001F')).ToArray());
+    }
+
+    private void OnCompletionReply(string payload)
+    {
+        CompletionResult? result = null;
+        int id;
+        try
+        {
+            (id, var records) = ParseReply(payload);
+            if (records.Length > 0)
+                result = new CompletionResult(int.Parse(records[0][0]), int.Parse(records[0][1]),
+                    records.Skip(1).Where(r => r.Length == 4).Select(r => new CompletionMatch(r[0], r[1], r[2], r[3])).ToList());
+        }
+        catch (Exception e) when (e is FormatException or ArgumentException or IndexOutOfRangeException) { return; }
+        lock (_sync)
+            if (id == _completionId) _completion?.TrySetResult(result);
+    }
+
+    private void OnSyntaxReply(string payload)
+    {
+        try
+        {
+            var (id, records) = ParseReply(payload);
+            SyntaxChecked?.Invoke(id, records.Where(r => r.Length == 3)
+                .Select(r => new SyntaxError(int.Parse(r[0]), int.Parse(r[1]), r[2])).ToList());
+        }
+        catch (Exception e) when (e is FormatException or ArgumentException) { }
     }
 
     /// <summary>Types text into the console, for a program that is waiting for an answer ("\r" is Enter).</summary>
@@ -257,6 +327,8 @@ public sealed class PowerShellSession : IDisposable
                     InputRequested?.Invoke(prompt, mask);
                     break;
                 }
+            case 'T': OnCompletionReply(payload); break;
+            case 'X': OnSyntaxReply(payload); break;
             case 'C': ClearRequested?.Invoke(); break;
             case 'Y':
                 {
@@ -298,6 +370,7 @@ public sealed class PowerShellSession : IDisposable
         lock (_sync)
         {
             _generation++;
+            _completion?.TrySetResult(null);
             p = _process;
             _process = null;
             pipe = _pipe;

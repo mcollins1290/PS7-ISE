@@ -1,0 +1,38 @@
+<Popup x:Class="PS7ISE.CompletionPopup"
+       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+       Placement="Custom" StaysOpen="True" AllowsTransparency="True" Focusable="False">
+    <Border x:Name="Frame" BorderThickness="1" MinWidth="260" MaxWidth="560">
+        <DockPanel>
+            <TextBlock x:Name="Details" DockPanel.Dock="Bottom" Padding="8,4" MaxHeight="58" FontSize="12"
+                       TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Opacity="0.75" />
+            <ListBox x:Name="List" MaxHeight="220" Padding="0" BorderThickness="0" Background="Transparent" Focusable="False"
+                     FontFamily="Cascadia Mono, Consolas" DisplayMemberPath="Label"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     SelectionChanged="List_SelectionChanged" PreviewMouseLeftButtonUp="List_MouseUp">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Focusable" Value="False" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <Border x:Name="Row" Background="Transparent" Padding="8,2">
+                                        <ContentPresenter />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Row" Property="Background" Value="#30808080" />
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="Row" Property="Background" Value="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListBox}}" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </ListBox.ItemContainerStyle>
+            </ListBox>
+        </DockPanel>
+    </Border>
+</Popup>

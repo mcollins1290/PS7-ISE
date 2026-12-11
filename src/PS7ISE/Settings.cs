@@ -8,6 +8,12 @@ public sealed class Settings
 {
     public double FontSize { get; set; } = 14;
     public List<string> OpenFiles { get; set; } = new();
+    /// <summary>Most recent first.</summary>
+    public List<string> RecentFiles { get; set; } = new();
+    /// <summary>Keep the command box's history between sessions.</summary>
+    public bool RememberHistory { get; set; } = true;
+    /// <summary>Show a Windows notification when a long script ends while another window is in front.</summary>
+    public bool NotifyWhenFinished { get; set; } = true;
     public double Width { get; set; } = 1200;
     public double Height { get; set; } = 820;
     public double? Left { get; set; }

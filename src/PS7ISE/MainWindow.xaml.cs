@@ -61,11 +61,21 @@ public partial class MainWindow : Window
         Closing += Window_Closing;
         OutputEditor.PreviewMouseWheel += Zoom_MouseWheel;
 
-        foreach (var f in _settings.OpenFiles.Where(File.Exists)) OpenFile(f, quiet: true);
+        if (!RestoreTabs())
+            foreach (var f in _settings.OpenFiles.Where(File.Exists)) OpenFile(f, quiet: true, recent: false);
         foreach (var f in args.Where(File.Exists)) OpenFile(f, quiet: true);
         if (Tabs.Items.Count == 0) NewTab();
+        StartRecovery();
+        StartEditingHelp();
+
+        if (_settings.RememberHistory) _history.AddRange(CommandHistory.Load());
+        _historyIndex = _history.Count;
+        FindReplace.Attach(CurrentTab?.Editor);
+        FindReplace.Closed += FocusEditor;
 
         AutoUpdateMenuItem.IsChecked = _settings.CheckForUpdatesOnStartup;
+        RememberHistoryItem.IsChecked = _settings.RememberHistory;
+        NotifyItem.IsChecked = _settings.NotifyWhenFinished;
         UpdateThemeMenu();
         Theme.Changed += OnThemeChanged;
         Closed += (_, _) => Theme.Changed -= OnThemeChanged;
@@ -84,6 +94,7 @@ public partial class MainWindow : Window
         Loaded += (_, _) =>
         {
             StartSession();
+            if (_recoveryNotice != null) _console.Append(_recoveryNotice, true, OutputConsole.InfoBrush);
             if (justUpdated)
             {
                 _console.Append($"{AppInfo.Name} was updated to {AppInfo.VersionText}.", true, OutputConsole.InfoBrush);
@@ -141,14 +152,15 @@ public partial class MainWindow : Window
         var notes = string.IsNullOrWhiteSpace(info.Notes) ? "" : "\n\nWhat's new:\n" + Truncate(info.Notes.Trim(), 900);
         var answer = MessageBox.Show(this,
             $"Version {info.Version} is available. You have {AppInfo.Version}.{notes}\n\n" +
-            "Install it now? PowerShell 7 ISE will close, update, and reopen.",
+            "Install it now? PowerShell 7 ISE will close, update, and reopen. Unsaved tabs are kept.",
             // (the portable build replaces its own exe; the installed build runs the setup program)
             "Update Available", MessageBoxButton.YesNo, MessageBoxImage.Information);
         if (answer != MessageBoxResult.Yes) return;
 
-        // Give the user a chance to save their work before the app closes.
-        foreach (var tab in AllTabs.ToList())
-            if (!ConfirmDiscard(tab)) return;
+        // Unsaved tabs come back after the update. If they can't be backed up, ask about saving them.
+        if (!_recovery.Save(SnapshotTabs()))
+            foreach (var tab in AllTabs.ToList())
+                if (!ConfirmDiscard(tab)) return;
 
         _updating = true;
         try
@@ -249,6 +261,7 @@ public partial class MainWindow : Window
                 });
                 s.ClearRequested += () => _uiQueue.Enqueue(_console.Clear);
                 s.InputRequested += (prompt, mask) => _uiQueue.Enqueue(() => AnswerReadHost(prompt, mask));
+                s.SyntaxChecked += (id, errors) => _uiQueue.Enqueue(() => OnSyntaxChecked(id, errors));
                 s.StateChanged += () => _uiQueue.Enqueue(UpdateState);
                 // Queued after the run's output, so the prompt always comes last.
                 s.RunFinished += () => _uiQueue.Enqueue(ShowIdlePrompt);
@@ -319,7 +332,7 @@ public partial class MainWindow : Window
         CommandBox.ToolTip = answering
             ? "A script is running. Type an answer for a program that is waiting and press Enter (Ctrl+D sends end of input)"
             : "Type a command and press Enter to run it (Shift+Enter for a new line, Up/Down for history)";
-        if (!s.IsBusy) { _runStart = null; _consoleLineOpen = false; }
+        if (!s.IsBusy) { NotifyIfAway(); _runStart = null; _consoleLineOpen = false; }
 
         StatusText.Text = !s.IsReady ? "Starting PowerShell..." : s.IsBusy ? RunningText() : "Ready";
     }
@@ -363,6 +376,7 @@ public partial class MainWindow : Window
 
     private bool Execute(string code, string echo)
     {
+        _completion.Close();
         var s = _session;
         if (s == null || !s.IsReady)
         {
@@ -387,6 +401,7 @@ public partial class MainWindow : Window
 
         if (string.IsNullOrWhiteSpace(code)) { ShowIdlePrompt(); return true; }
         _runStart = DateTime.UtcNow;
+        _runLabel = RunLabelFor(echo);
         _lastOutput = DateTime.UtcNow;
         _quietHintShown = false;
         return s.Run(code, OutputWidthInChars());
@@ -467,13 +482,15 @@ public partial class MainWindow : Window
 
     // ------------------------------------------------------------------ tabs and files
 
-    private ScriptTab NewTab()
+    private ScriptTab NewTab(string? untitledName = null)
     {
-        var tab = new ScriptTab(_fontSize, BuildEditorContextMenu());
+        var tab = new ScriptTab(_fontSize, BuildEditorContextMenu(), untitledName);
         tab.CloseRequested += t => CloseTab(t);
-        tab.StateChanged += _ => UpdateTitle();
+        tab.StateChanged += _ => { UpdateTitle(); _recoveryPending = true; };
+        tab.TextChanged += _ => _recoveryPending = true;
         tab.Editor.TextArea.Caret.PositionChanged += (_, _) => UpdateCaret();
         tab.Editor.PreviewMouseWheel += Zoom_MouseWheel;
+        AttachEditingHelp(tab);
         Tabs.Items.Add(tab.TabItem);
         Tabs.SelectedItem = tab.TabItem;
         FocusEditor();
@@ -491,6 +508,7 @@ public partial class MainWindow : Window
             menu.Items.Add(item);
         }
         Add("Run _Selection", null, "F8", RunSelection_Click);
+        Add("Co_mment / Uncomment", null, "Ctrl+/", ToggleComment_Click);
         menu.Items.Add(new Separator());
         Add("Cu_t", ApplicationCommands.Cut, "Ctrl+X");
         Add("_Copy", ApplicationCommands.Copy, "Ctrl+C");
@@ -502,13 +520,14 @@ public partial class MainWindow : Window
         return menu;
     }
 
-    private void OpenFile(string path, bool quiet = false)
+    private void OpenFile(string path, bool quiet = false, bool recent = true)
     {
         var full = Path.GetFullPath(path);
         var existing = AllTabs.FirstOrDefault(t => string.Equals(t.FilePath, full, StringComparison.OrdinalIgnoreCase));
         if (existing != null)
         {
             Tabs.SelectedItem = existing.TabItem;
+            if (recent) AddRecentFile(full);
             return;
         }
         try
@@ -517,6 +536,7 @@ public partial class MainWindow : Window
             var cur = CurrentTab;
             var tab = cur != null && cur.FilePath == null && !cur.IsDirty && cur.Editor.Document.TextLength == 0 ? cur : NewTab();
             tab.Load(full);
+            if (recent) AddRecentFile(full);
             Tabs.SelectedItem = tab.TabItem;
             UpdateTitle();
         }
@@ -556,6 +576,7 @@ public partial class MainWindow : Window
         try
         {
             tab.SaveTo(dlg.FileName);
+            AddRecentFile(tab.FilePath!);
             StatusText.Text = $"Saved {tab.FilePath}";
             return true;
         }
@@ -585,6 +606,7 @@ public partial class MainWindow : Window
     {
         if (!ConfirmDiscard(tab)) return;
         Tabs.Items.Remove(tab.TabItem);
+        _recoveryPending = true;
         if (Tabs.Items.Count == 0) NewTab();
         UpdateTitle();
     }
@@ -653,6 +675,12 @@ public partial class MainWindow : Window
         else if (ctrlShift && key == Key.S) { if (CurrentTab is { } t) SaveAs(t); }
         else if (ctrl && (key == Key.W || key == Key.F4)) { if (CurrentTab is { } t) CloseTab(t); }
         else if (ctrl && key == Key.L) ClearConsole();
+        else if (ctrl && key == Key.F) FindReplace.Open(replace: false);
+        else if (ctrl && key == Key.H) FindReplace.Open(replace: true);
+        else if (key == Key.F3 && (mods is ModifierKeys.None or ModifierKeys.Shift)) FindAgain(forward: mods == ModifierKeys.None);
+        else if (ctrl && (key is Key.OemQuestion or Key.Divide) && CurrentTab?.Editor.IsKeyboardFocusWithin == true) ToggleComment();
+        else if (key == Key.Escape && mods == ModifierKeys.None && FindReplace.IsOpen && !_completion.IsOpen &&
+                 CurrentTab?.Editor.IsKeyboardFocusWithin == true) FindReplace.Close();
         else if (ctrl && key == Key.G) GoToLine_Click(this, e);
         else if (ctrl && (key == Key.OemPlus || key == Key.Add)) SetFontSize(_fontSize + 1);
         else if (ctrl && (key == Key.OemMinus || key == Key.Subtract)) SetFontSize(_fontSize - 1);
@@ -663,6 +691,12 @@ public partial class MainWindow : Window
 
     private void CommandBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (_commandTarget != null && HandleCompletionKey(_commandTarget, e))
+        {
+            e.Handled = true;
+            return;
+        }
+
         // While a script runs, the box sends answers to whatever program is waiting for input.
         if (_session is { IsBusy: true, IsReady: true } s)
         {
@@ -692,8 +726,7 @@ public partial class MainWindow : Window
                 Execute(text, text); // shows the reason in the status bar
                 return;
             }
-            if (!string.IsNullOrWhiteSpace(text) && (_history.Count == 0 || _history[^1] != text))
-                _history.Add(text);
+            if (!string.IsNullOrWhiteSpace(text)) RememberCommand(text);
             _historyIndex = _history.Count;
             CommandBox.Clear();
             if (text.Trim() is "cls" or "clear" or "Clear-Host")
@@ -763,6 +796,7 @@ public partial class MainWindow : Window
             }
         }
 
+        _settings.RecentFiles = Settings.Load().RecentFiles; // other windows may have added some
         _settings.FontSize = _fontSize;
         _settings.OpenFiles = AllTabs.Where(t => t.FilePath != null).Select(t => t.FilePath!).ToList();
         _settings.Maximized = WindowState == WindowState.Maximized;
@@ -773,8 +807,14 @@ public partial class MainWindow : Window
         _settings.Height = bounds.Height;
         _settings.Save();
 
+        // After a normal close everything has been saved or discarded. Otherwise (an update, or Windows
+        // shutting down) keep the tabs for next time. Must come before the relaunch below.
+        if (_skipSaveCheck) _recovery.Save(SnapshotTabs());
+        _recovery.Close(keep: _skipSaveCheck);
+
         _drainTimer.Stop();
         _runClock.Stop();
+        _notifier?.Dispose();
         _session?.Dispose();
 
         if (_relaunchAfterClose != null)
@@ -818,8 +858,6 @@ public partial class MainWindow : Window
 
     private void CloseTab_Click(object sender, RoutedEventArgs e) { if (CurrentTab is { } t) CloseTab(t); }
     private void Exit_Click(object sender, RoutedEventArgs e) => Close();
-
-    private void Find_Click(object sender, RoutedEventArgs e) => CurrentTab?.Search.Open();
 
     private void GoToLine_Click(object sender, RoutedEventArgs e)
     {
@@ -933,6 +971,10 @@ public partial class MainWindow : Window
     private void Tabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (e.OriginalSource != Tabs) return;
+        _recoveryPending = true;
+        _completion.Close();
+        UpdateErrorCount();
+        FindReplace.Attach(CurrentTab?.Editor);
         UpdateTitle();
         FocusEditor();
     }
